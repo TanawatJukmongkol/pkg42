@@ -74,8 +74,19 @@ pub fn install(sys: &Sys, r: &Remote, half: Half) -> Result<Info> {
     })
 }
 
+/// Tells the progress bar.
+struct Counted<R>(R);
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(b)?;
+        crate::ui::bytes(n as u64);
+        Ok(n)
+    }
+}
+
 fn download(sys: &Sys, r: &Remote, dest: &std::path::Path) -> Result<()> {
-    let body = sys.http.need(&format!("{CACHE}/{}", r.url))?;
+    let body = Counted(sys.http.need(&format!("{CACHE}/{}", r.url))?);
     let plain = decompress(&r.compression, BufReader::with_capacity(256 << 10, body))?;
     let mut h = BufReader::with_capacity(256 << 10, Hashing::new(plain.take(r.nar_size)));
     nar::restore(&mut h, dest)?;

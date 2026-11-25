@@ -7,6 +7,7 @@ use crate::nar;
 use crate::store::{Half, Info, parse_abs, sri};
 use crate::substitute::{self, Remote};
 use crate::sys::{Sys, human, par_map};
+use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
 use nix_compat::nixhash::{NixHash, NixHashDigester};
 use nix_compat::store_path::StorePath;
@@ -149,16 +150,19 @@ pub fn realise(sys: &Sys, known: &Known, wanted: &[StorePath], half: Half) -> Re
         true => Half::Kept,
         false => Half::Temp,
     };
-    announce(&plan);
+    let _frame = announce(&plan);
     fetch_all(sys, known, &plan, &kept, &order)?;
     for p in &order {
         if let Step::Build(drv) = &plan[p] {
+            let d = known.drv(drv).expect("planned");
+            let mut built = None;
             if !sys.store.has(p, Half::Temp)? {
-                let d = known.drv(drv).expect("planned");
                 let inputs = inputs(known, drv)?;
                 build::run(sys, d, &inputs, &parse_abs(SANDBOX_SHELL)?)
                     .with_context(|| format!("building {}", d.name()))?;
+                built = Some(d.name().as_ref());
             }
+            ui::done(&p.to_string(), false, built);
             // Results are built on goinfre.
             if kept.contains(p) {
                 sys.store.keep(p)?;
@@ -186,7 +190,8 @@ fn summary(names: &[String], n: usize) -> String {
     s
 }
 
-fn announce(plan: &Plan) {
+/// Says what is going to happen, and starts the progress bar for it.
+fn announce(plan: &Plan) -> ui::Frame {
     let subs: Vec<&Remote> = plan
         .values()
         .filter_map(|s| {
@@ -207,23 +212,29 @@ fn announce(plan: &Plan) {
             }
         })
         .collect();
+    let download: u64 = subs.iter().map(|r| r.download).sum();
     if !subs.is_empty() {
-        eprintln!(
+        ui::say(&format!(
             "downloading {} paths ({}, {} unpacked)",
             subs.len(),
             human(subs.iter().map(|r| r.download).sum()),
             human(subs.iter().map(|r| r.nar_size).sum())
-        );
+        ));
     }
     if !builds.is_empty() {
         // Names only; crates and the like can be many.
         let names: Vec<String> = builds.iter().map(|d| drv_name(d)).collect();
-        eprintln!(
+        ui::say(&format!(
             "building {} derivations: {}",
             names.len(),
             summary(&names, 8)
-        );
+        ));
     }
+    let work = plan
+        .values()
+        .filter(|s| !matches!(s, Step::Present))
+        .count();
+    ui::begin(work as u64, download)
 }
 
 /// Fetches in parallel; registers each path once its references are valid, so
@@ -253,6 +264,7 @@ fn fetch_all(
             false => Half::Temp,
         };
         if sys.store.has(p, half)? {
+            ui::done(&p.to_string(), false, None);
             return Ok(());
         }
         let info = match &plan[p] {
@@ -262,8 +274,9 @@ fn fetch_all(
         };
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         if sys.verbose || total > 1 {
-            eprintln!("[{n}/{total}] {}", p.name());
+            ui::note(&format!("[{n}/{total}] {}", p.name()));
         }
+        ui::done(&p.to_string(), matches!(plan[p], Step::Substitute(_)), None);
         let mut q = ready.lock().expect("not poisoned");
         q.push((info, half));
         while let Some(i) = next_ready(sys, &q)? {
@@ -301,7 +314,7 @@ fn materialise(sys: &Sys, p: &StorePath, s: &Source, half: Half) -> Result<Info>
             Source::Url { url, hash } => download(sys, url, hash, tmp, false),
             Source::Tarball { url, nar_hash } => {
                 let scratch = Scratch::new(&sys.layout.builds())?;
-                eprintln!("fetching {url}");
+                ui::note(&format!("fetching {url}"));
                 let (dir, _) = fetch::untar(sys, url, &scratch.0)?;
                 let got = nar::summarise(&dir, &None, &BTreeSet::new())?.hash;
                 if got != *nar_hash {
@@ -339,7 +352,7 @@ fn put_file(dest: &Path, data: &[u8]) -> Result<()> {
 /// Downloads a file, checking its flat hash.
 pub fn download(sys: &Sys, url: &str, hash: &NixHash, dest: &Path, exec: bool) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    eprintln!("fetching {url}");
+    ui::note(&format!("fetching {url}"));
     let mut body = sys.http.need(url)?;
     let mode = if exec { 0o555 } else { 0o444 };
     let mut f = std::fs::OpenOptions::new()

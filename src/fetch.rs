@@ -136,7 +136,7 @@ pub fn tree(sys: &Sys, r: &FlakeRef) -> Result<Tree> {
             (dir, 1)
         }
         Kind::Tarball { url } => {
-            eprintln!("fetching {url}");
+            crate::ui::note(&format!("fetching {url}"));
             untar(sys, url, &tmp.0)?
         }
         Kind::Forge { .. } => {
@@ -145,7 +145,7 @@ pub fn tree(sys: &Sys, r: &FlakeRef) -> Result<Tree> {
                 None => ls_remote(&r.clone_url().expect("forge"), r.reference.as_deref())?,
             };
             let url = r.archive_url(&rev).expect("forge");
-            eprintln!("fetching {url}");
+            crate::ui::note(&format!("fetching {url}"));
             pinned.rev = Some(rev);
             untar(sys, &url, &tmp.0)?
         }
@@ -154,7 +154,7 @@ pub fn tree(sys: &Sys, r: &FlakeRef) -> Result<Tree> {
                 Some(r) => r.clone(),
                 None => ls_remote(url, r.reference.as_deref())?,
             };
-            eprintln!("fetching {url} at {rev}");
+            crate::ui::note(&format!("fetching {url} at {rev}"));
             pinned.reference = r.reference.clone();
             let out = checkout(url, &rev, r.reference.as_deref(), *submodules, &tmp.0)?;
             pinned.rev = Some(rev);

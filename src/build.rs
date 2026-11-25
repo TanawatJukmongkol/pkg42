@@ -3,10 +3,10 @@ use crate::core::sandbox::{self, BuildBox};
 use crate::fetch::Scratch;
 use crate::http::decompress;
 use crate::nar;
-use crate::progress::Progress;
 use crate::realise;
 use crate::store::{Half, Info, mkdirs, sri};
 use crate::sys::Sys;
+use crate::ui;
 use anyhow::{Context, Result, anyhow, bail};
 use bstr::ByteSlice;
 use nix_compat::derivation::{Derivation, OutputHash, OutputHashMode};
@@ -151,7 +151,7 @@ pub fn run(
             drv.system()
         );
     }
-    eprintln!("building {}", drv.name());
+    ui::building(drv.name().as_ref());
     let closure = sys.store.closure(inputs.iter().cloned())?;
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut st = setup(drv, cores, |k| std::env::var(k).ok())?;
@@ -399,19 +399,13 @@ fn execute(sys: &Sys, drv: &Derivation, args: &[OsString]) -> Result<()> {
         unsafe { libc::close(fd) };
     }
     let mut child = child.context("running bwrap")?;
-    let progress = (!sys.verbose).then(|| Progress::start(drv.name().as_ref()));
     let mut tail: VecDeque<String> = VecDeque::new();
     let mut lines = BufReader::new(rd);
     let mut line = Vec::new();
     while lines.read_until(b'\n', &mut line)? > 0 {
         log.write_all(&line)?;
         let text = line.to_str_lossy().trim_end().to_owned();
-        if sys.verbose {
-            eprintln!("{}> {text}", drv.name());
-        }
-        if let Some(p) = &progress {
-            p.line(&text);
-        }
+        ui::output(drv.name().as_ref(), &text, sys.verbose);
         if tail.len() == 25 {
             tail.pop_front();
         }
@@ -419,8 +413,8 @@ fn execute(sys: &Sys, drv: &Derivation, args: &[OsString]) -> Result<()> {
         line.clear();
     }
     let status = child.wait()?;
-    drop(progress);
     if !status.success() {
+        ui::failed(drv.name().as_ref());
         let tail: Vec<String> = tail.into_iter().map(|l| format!("  {l}")).collect();
         bail!(
             "builder failed ({status}); last lines:\n{}\nfull log: {}",
@@ -502,7 +496,7 @@ fn builtin_fetchurl(sys: &Sys, drv: &Derivation) -> Result<()> {
     let (exec, unpack) = (var("executable") == "1", var("unpack") == "1");
     let at = sys.store.place(out, Half::Temp, |tmp| {
         if unpack {
-            eprintln!("fetching {url}");
+            ui::note(&format!("fetching {url}"));
             let kind = url.rsplit('.').next().unwrap_or_default();
             let kind = if kind == "nar" { "none" } else { kind };
             let plain = decompress(kind, BufReader::new(sys.http.need(&url)?))?;

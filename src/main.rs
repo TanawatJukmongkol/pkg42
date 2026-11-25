@@ -14,12 +14,12 @@ mod http;
 mod layout;
 mod nar;
 mod own;
-mod progress;
 mod realise;
 mod runner;
 mod store;
 mod substitute;
 mod sys;
+mod ui;
 mod vfs;
 
 use layout::Layout;

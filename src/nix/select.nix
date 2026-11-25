@@ -1,0 +1,59 @@
+# Selects installables out of a flake and describes them as plain data.
+let
+  discard = builtins.unsafeDiscardStringContext;
+  isDrv = v: builtins.isAttrs v && (v.type or null) == "derivation";
+  lookup =
+    path: set:
+    if path == [ ] then
+      { found = true; value = set; }
+    else if builtins.isAttrs set && set ? ${builtins.head path} then
+      lookup (builtins.tail path) set.${builtins.head path}
+    else
+      { found = false; };
+  describe =
+    attr: d:
+    if !(isDrv d) then
+      throw "'${attr}' is not a package"
+    else
+      {
+        inherit attr;
+        name = d.name;
+        drvPath = discard d.drvPath;
+        outputs = builtins.listToAttrs (
+          map (o: { name = o; value = discard d.${o}.outPath; }) (d.outputs or [ "out" ])
+        );
+        install = d.meta.outputsToInstall or [ (d.outputName or "out") ];
+        main = d.meta.mainProgram or d.pname or (builtins.parseDrvName d.name).name;
+      };
+in
+{
+  # One attribute, tried under the usual flake output prefixes.
+  one =
+    flake: system: path:
+    let
+      attr = builtins.concatStringsSep "." path;
+      full = if path == [ ] then [ "default" ] else path;
+      hits = builtins.filter (r: r.found) (
+        map (p: lookup (p ++ full) flake.outputs) [
+          [ "packages" system ]
+          [ "legacyPackages" system ]
+          [ ]
+        ]
+      );
+    in
+    if hits == [ ] then
+      throw "flake does not provide '${attr}' for ${system}"
+    else
+      [ (describe attr (builtins.head hits).value) ];
+
+  # Everything under packages.<system>, the profile, and loader.<system>, the
+  # libraries for programs that were not built by Nix.
+  all =
+    flake: system:
+    let
+      ps = flake.outputs.packages.${system} or { };
+      ls = flake.outputs.loader.${system} or [ ];
+    in
+    map (n: describe n ps.${n}) (builtins.attrNames ps)
+    ++ map (d: describe "loader" d // { loader = true; install = [ (d.outputName or "out") ]; }) ls;
+}

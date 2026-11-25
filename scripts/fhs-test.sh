@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Checks the FHS view and the loader for programs not built by Nix. Uses
+# throw-away directories; needs the network.
+set -u
+PKG42=$(realpath "${1:-target/release/pkg42}")
+ID=pkg42-fhs-test-$$
+W=$(mktemp -d)
+export PKG42_CONFIG=$W/config PKG42_STATE=$W/state
+export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
+fails=0
+cleanup() { chmod -R u+w "$PKG42_ROOT" "$PKG42_CACHE" 2>/dev/null; rm -rf "$PKG42_ROOT" "$PKG42_CACHE" "$W"; }
+trap cleanup EXIT
+ok() { if "${@:2}" >"$W/out" 2>&1; then echo "ok    $1"; else echo "FAIL  $1"; sed 's/^/      /' "$W/out" | tail -8; fails=$((fails + 1)); fi; }
+# v COMMAND: shell code run in the view, in $W
+v() { (cd "$W" && "$PKG42" shell -c bash -c "$1"); }
+is() { [ "$1" = "$2" ] || { echo "got '$1', want '$2'"; return 1; }; }
+
+"$PKG42" init >/dev/null
+ok "add" "$PKG42" add ripgrep fish hello python3
+
+echo "# layout"
+ok "packages in /usr/local/bin" v '[ "$(type -p rg)" = /usr/local/bin/rg ] && rg --version'
+ok "gaps in /usr/bin are filled" v '/usr/bin/fish --version'
+ok "#! lines work" v 'printf "#!/usr/bin/fish\necho ok\n" >s; chmod +x s; [ "$(./s)" = ok ]'
+ok "host programs keep their path" v '[ "$(/usr/bin/python3 -V)" = "'"$(/usr/bin/python3 -V)"'" ] && [ "$(type -p python3)" = /usr/local/bin/python3 ]'
+ok "host /usr/local is there" v "ls /usr/local/bin/$(ls /usr/local/bin | head -1)"
+ok "man pages" v 'man -w rg'
+ok "share is merged" v 'ls /usr/share/fish /usr/local/share/fish && ls /usr/share/zsh'
+ok "nothing in /nix but packages" v '! env | grep -v "^PKG42\|^LOCALE\|^OLDPWD" | grep /nix/'
+ok "every host /usr/bin entry is visible" v 'ls /usr/bin >in; true'
+ok "... and none is missing" sh -c "ls /usr/bin | sort >$W/host; sort $W/in | comm -13 - $W/host | diff /dev/null -"
+ok "user and home unchanged" v '[ $(id -u) = '"$(id -u)"' ] && touch $HOME/.'"$ID"' && rm $HOME/.'"$ID"
+ok "fakeroot" sh -c "[ \$($PKG42 shell --fakeroot -c id -u) = 0 ]"
+ok "nested shell" v "$PKG42 shell -c rg --version"
+ok "nested fakeroot" v "[ \$($PKG42 shell --fakeroot -c id -u) = 0 ]"
+ok "run" sh -c "[ \"\$($PKG42 run nixpkgs#cowsay -- hi | grep -c hi)\" = 1 ]"
+ok "shell with another package" "$PKG42" shell nixpkgs#jq -c sh -c 'ls /usr/local/bin/jq && jq --version'
+ok "exit status is passed on" sh -c "$PKG42 shell -c sh -c 'exit 7'; [ \$? = 7 ]"
+
+echo "# host compiler and tools inside"
+cat >"$W/m.cpp" <<'C'
+#include <iostream>
+#include <thread>
+thread_local int x = 1;
+int main(int c, char **v) { std::thread([] { x = 2; }).join(); std::cout << "x" << x << v[0] << std::endl; return c - 1; }
+C
+cat >"$W/tls.c" <<'C'
+__thread int x; int *f(void) { return &x; }
+C
+cat >"$W/bug.c" <<'C'
+#include <stdlib.h>
+int main(void) { int *p = malloc(4); p[1] = 1; return 0; }
+C
+ok "g++" v 'g++ -pthread m.cpp -o m && ./m'
+ok "result runs outside" "$W/m"
+ok "result needs the host's glibc only" sh -c "! objdump -T $W/m | grep -q 'GLIBC_2.3[6-9]\|GLIBC_2.4'"
+ok "shared library with TLS" v 'gcc -shared -fPIC tls.c -o libtls.so && readelf -dW libtls.so | grep -q ld-linux'
+ok "clang" v 'clang++ -pthread m.cpp -o mc && ./mc'
+ok "static" v 'gcc -static bug.c -o st && ./st'
+ok "address sanitizer" v 'gcc -g -fsanitize=address bug.c -o bug && ./bug 2>&1 | grep -q heap-buffer-overflow'
+ok "gdb" v 'gcc -g bug.c -o bug && gdb -nx -q -batch -ex "b main" -ex run -ex bt -ex c ./bug </dev/null 2>&1 | grep -q "main () at bug.c"'
+ok "valgrind" v 'gcc -g bug.c -o bug && valgrind ./bug 2>&1 | grep -q "Invalid write"'
+ok "strace" v '! type strace >/dev/null 2>&1 || strace -f ./m 2>&1 | grep -q exited'
+ok "ldd" v 'ldd ./m | grep libstdc++'
+ok "host python" v '/usr/bin/python3 -c "import ssl, ctypes, sqlite3"'
+ok "/proc/self/exe" v '[ "$(readlink /proc/self/exe)" = "$(realpath $(type -p readlink))" ]'
+
+echo "# programs built elsewhere against a newer system"
+N=$("$PKG42" build nixpkgs#gcc | tail -1)
+cat >"$W/new.cpp" <<'C'
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <iostream>
+#include <format>
+#include <gnu/libc-version.h>
+int main(int c, char **v) { std::cout << std::format("{} {}\n", gnu_get_libc_version(), strtol("42", 0, 10)); return getenv("LD_LIBRARY_PATH") != 0; }
+C
+cat >"$W/z.c" <<'C'
+#include <stdio.h>
+extern const char *sodium_version_string(void);
+int main(void) { puts(sodium_version_string()); return 0; }
+C
+ok "build one" "$PKG42" shell nixpkgs#gcc -c bash -c "cd $W && g++ -std=c++23 new.cpp -o new -Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2 && test -x new"
+ok "strip its store paths" "$PKG42" shell nixpkgs#patchelf -c patchelf --set-rpath '' --set-interpreter /lib64/ld-linux-x86-64.so.2 "$W/new"
+ok "it fails on the host" sh -c "! $W/new"
+ok "it runs in the view" v './new | grep 42'
+ok "it runs without environment" v 'env -i ./new'
+ok "forced to the host's loader it fails" v '! PKG42_LD=host ./new'
+ok "a host program on Nix's glibc" v 'PKG42_LD=nix ./m && PKG42_LD=nix /usr/bin/ls / && PKG42_LD=nix /usr/bin/python3 -c "import ssl"'
+ok "host programs use the host's glibc" v '/usr/bin/python3 -c "import platform; assert platform.libc_ver()[1] == \"'"$(ldd --version | head -1 | grep -o '[0-9.]*$')"'\", platform.libc_ver(); import os; assert os.confstr(\"CS_GNU_LIBC_VERSION\").endswith(\"'"$(ldd --version | head -1 | grep -o '[0-9.]*$')"'\")"'
+ok "Nix programs still use their own" v '! ldd /usr/local/bin/rg 2>/dev/null | grep " /lib/"'
+ok "ldd of it" v 'ldd ./new | grep "libc.so.6 => /nix/store"'
+
+echo "# robustness"
+ok "packages added in an open shell" v "! type cbonsai 2>/dev/null && $PKG42 add cbonsai && hash -r && cbonsai -h"
+"$PKG42" shell nixpkgs#sl -c sh -c "touch $W/up; sleep 6; ls /usr/local/bin/sl >$W/jq; ls -L /usr/local/share/man/man1/rg.1.gz /usr/local/bin/rg >>$W/jq" & job=$!
+until [ -e "$W/up" ]; do sleep .1; done
+n=$(ls "$PKG42_CACHE/fhs" | wc -l)
+"$PKG42" gc >/dev/null
+ok "gc keeps the layer in use" sh -c "[ \$(ls $PKG42_CACHE/fhs | wc -l) -le $n ] && [ \$(ls $PKG42_CACHE/fhs | wc -l) -ge 2 ] && kill -0 $job"
+wait $job
+ok "... and it still worked" grep -q /usr/local/bin/sl "$W/jq"
+ok "layers are made again" sh -c "rm -rf $PKG42_CACHE/fhs; $PKG42_STATE/bin/rg --version"
+ok "parallel first runs" sh -c "rm -rf $PKG42_CACHE/fhs; for i in 1 2 3 4 5 6; do $PKG42_STATE/bin/hello & done >$W/p; wait; [ \$(wc -l <$W/p) = 6 ]"
+ok "gc" "$PKG42" gc
+ok "one layer is left" sh -c "[ \$(ls $PKG42_CACHE/fhs | wc -l) = 1 ]"
+ok "doctor" "$PKG42" doctor
+ok "host programs survive a wiped store" v "cd / && mv $PKG42_ROOT/nix/store $PKG42_ROOT/gone && /usr/bin/ls / && PKG42_LD=nix /usr/bin/ls /; r=\$?; /usr/bin/mv $PKG42_ROOT/gone $PKG42_ROOT/nix/store; exit \$r"
+sed -i 's/loader\.\${system}/unused/' "$PKG42_CONFIG/flake.nix"
+ok "works without a loader list" "$PKG42" sync
+ok "... on the host's loader" v 'readlink /lib64/ld-linux-x86-64.so.2 && ./m && rg --version'
+
+echo; echo "$fails failure(s)"; exit $((fails > 0))

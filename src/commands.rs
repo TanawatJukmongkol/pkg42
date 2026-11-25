@@ -1,0 +1,726 @@
+//! The command line.
+use crate::core::flakeref::{FlakeRef, Kind, split_installable};
+use crate::core::lock::{Lock, Update};
+use crate::core::plan;
+use crate::core::profile as pure;
+use crate::eval::Evaluator;
+use crate::eval::known::Known;
+use crate::fhs;
+use crate::flake::{self, Package};
+use crate::generation::{self as gens, Manifest};
+use crate::http::decompress;
+use crate::layout::Layout;
+use crate::own;
+use crate::realise::{self, SANDBOX_SHELL};
+use crate::runner;
+use crate::store::{mkdirs, parse, parse_abs, write_atomic};
+use crate::sys::{Sys, human};
+use anyhow::{Context, Result, anyhow, bail};
+use nix_compat::nixhash::Sha256;
+use nix_compat::store_path::StorePath;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::rc::Rc;
+
+const HELP: &str = "\
+pkg42 - rootless flake package manager for 42 workstations
+
+  init [REF]               create ~/.config/pkg42/flake.nix; REF is a flake that
+                           provides pkg42, which then installs itself
+  add NAME...              add nixpkgs packages and install them
+  remove NAME...           remove packages
+  sync                     make the store match the flake (also after a wipe)
+  update [INPUT...]        update flake inputs, then sync
+  list                     installed packages
+  search TEXT              search nixpkgs
+  run REF#PKG [ARGS...]    run a package without installing it
+  shell REF#PKG... [-c CMD...]   shell (or command) with packages in PATH
+  build REF#PKG...         build or download, print store paths
+  generations              list generations
+  rollback [N]             go back to the previous (or given) generation
+  gc [--keep N] [--cache]  delete unused store paths (and local caches)
+  env                      shell code that puts shims in PATH
+  doctor                   check this workstation
+
+REF is a flake reference: `.`, `nixpkgs`, `github:owner/repo/branch`, ...
+Options: -L show build logs, --fakeroot run as uid 0 (run and shell).
+Files: ~/.config/pkg42 (config), ~/.local/share/pkg42 (generations, shims),
+~/sgoinfre/pkg42 (store), ~/goinfre/.pkg42-cache (caches); override them with
+PKG42_CONFIG, PKG42_STATE, PKG42_ROOT and PKG42_CACHE.
+";
+
+pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
+    let mut args: Vec<String> = args
+        .into_iter()
+        .map(|a| a.into_string().map_err(|a| anyhow!("bad argument {a:?}")))
+        .collect::<Result<_>>()?;
+    if args.is_empty() {
+        print!("{HELP}");
+        return Ok(());
+    }
+    let cmd = args.remove(0);
+    // `run` and `shell` pass trailing words through: only look at leading options there.
+    let own = match cmd.as_str() {
+        "run" | "shell" => args
+            .iter()
+            .take_while(|a| a.starts_with('-') && *a != "-c")
+            .count(),
+        _ => args.len(),
+    };
+    let mut flag = |names: &[&str]| {
+        let at = args
+            .iter()
+            .take(own)
+            .position(|a| names.contains(&a.as_str()));
+        at.map(|i| args.remove(i)).is_some()
+    };
+    let verbose = flag(&["-L", "--logs"]);
+    let fakeroot = matches!(cmd.as_str(), "run" | "shell") && flag(&["--fakeroot"]);
+    let sys = Rc::new(Sys::new(layout, verbose));
+    match cmd.as_str() {
+        "init" => init(&sys, args.first()),
+        "add" => edit(&sys, &args, true),
+        "remove" | "rm" => edit(&sys, &args, false),
+        "sync" => sync(&sys, &Update::Nothing),
+        "update" => sync(
+            &sys,
+            &if args.is_empty() {
+                Update::All
+            } else {
+                Update::Only(&args)
+            },
+        ),
+        "list" | "ls" => list(&sys),
+        "search" => search(&sys, &args),
+        "run" => run(&sys, &args, fakeroot),
+        "shell" => shell(&sys, &args, fakeroot),
+        "build" => build(&sys, &args),
+        "generations" => generations(&sys),
+        "rollback" => rollback(&sys, args.first()),
+        "gc" => gc(&sys, &args),
+        "env" => {
+            println!("export PATH=\"{}:$PATH\"", sys.layout.shims().display());
+            Ok(())
+        }
+        "doctor" => doctor(&sys),
+        "help" | "-h" | "--help" => {
+            print!("{HELP}");
+            Ok(())
+        }
+        "--version" | "-V" => {
+            println!("pkg42 {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        c => bail!("unknown command '{c}' (see pkg42 help)"),
+    }
+}
+
+/// The initial flake.nix. Lines marked `@self` make pkg42 install itself.
+fn template(own: Option<&str>) -> String {
+    include_str!("nix/template.nix")
+        .lines()
+        .filter_map(|l| match (l.split_once(" # @self"), own) {
+            (None, _) => Some(format!("{l}\n")),
+            (Some((l, _)), Some(url)) => Some(format!("{}\n", l.replace("@url@", url))),
+            (Some(_), None) => None,
+        })
+        .collect()
+}
+
+fn init(sys: &Sys, own: Option<&String>) -> Result<()> {
+    let own = match own {
+        None => None,
+        Some(s) => Some(match installable(sys, s)?.0.kind {
+            // Absolute, because the new flake is somewhere else.
+            Kind::Path { path } if Path::new(&path).join(".git").exists() => {
+                format!("git+file://{path}")
+            }
+            Kind::Path { path } => format!("path:{path}"),
+            _ => s.clone(),
+        }),
+    };
+    if let Some(bad) = own.as_ref().filter(|u| u.contains(['"', '\\', '$', '#'])) {
+        bail!("'{bad}' cannot be used as an input");
+    }
+    let f = sys.layout.config.join("flake.nix");
+    if f.exists() {
+        bail!("{} exists already", f.display());
+    }
+    mkdirs(&sys.layout.config)?;
+    write_atomic(&f, template(own.as_deref()).as_bytes())?;
+    let p = sys.layout.config.join("packages.json");
+    if !p.exists() {
+        write_atomic(&p, b"[]\n")?;
+    }
+    println!("created {}", f.display());
+    println!("next: pkg42 sync, pkg42 add ripgrep");
+    Ok(())
+}
+
+fn read_packages(sys: &Sys) -> Result<Vec<String>> {
+    let p = sys.layout.config.join("packages.json");
+    let s = fs::read(&p)
+        .with_context(|| format!("reading {} (run `pkg42 init` first)", p.display()))?;
+    serde_json::from_slice(&s).with_context(|| format!("{} must be a list of names", p.display()))
+}
+
+fn edit(sys: &Rc<Sys>, names: &[String], add: bool) -> Result<()> {
+    if names.is_empty() {
+        bail!("which packages?");
+    }
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| n.trim_start_matches("nixpkgs#").to_owned())
+        .collect();
+    if let Some(bad) = names.iter().find(|n| n.contains(['#', ':', '/'])) {
+        bail!(
+            "'{bad}' is not a nixpkgs name; add other flakes as inputs in {}",
+            sys.layout.config.join("flake.nix").display()
+        );
+    }
+    let old = read_packages(sys)?;
+    if !add && let Some(n) = names.iter().find(|n| !old.contains(n)) {
+        bail!("'{n}' is not in packages.json");
+    }
+    let new = if add {
+        pure::with_packages(&old, &names)
+    } else {
+        pure::without_packages(&old, &names)
+    };
+    let file = sys.layout.config.join("packages.json");
+    let write =
+        |l: &[String]| write_atomic(&file, (serde_json::to_string_pretty(l)? + "\n").as_bytes());
+    write(&new)?;
+    // A typo must not leave a broken configuration behind.
+    sync(sys, &Update::Nothing).inspect_err(|_| {
+        let _ = write(&old);
+    })
+}
+
+/// Evaluates an installable, going through the evaluation cache. The evaluator
+/// is returned when it ran, because builds need its derivations.
+fn evaluate(
+    sys: &Rc<Sys>,
+    r: &FlakeRef,
+    up: &Update,
+    attr: Option<&[String]>,
+) -> Result<(Vec<Package>, Evaluator)> {
+    let eval = Evaluator::new(sys.clone());
+    let f = flake::open(sys, &eval, r, up)?;
+    let key = Sha256::digest_display(format_args!(
+        "{}|{}|{}|{}|{:?}",
+        env!("CARGO_PKG_VERSION"),
+        f.tree.path,
+        f.dir,
+        f.lock.render(),
+        attr
+    ));
+    let file = sys.layout.cache.join("eval").join(format!("{key:x}.json"));
+    if let Ok(s) = fs::read(&file)
+        && let Ok(pkgs) = serde_json::from_slice::<Vec<Package>>(&s)
+        && realise_packages(sys, &pkgs, &Known::default(), true)?
+    {
+        return Ok((pkgs, eval));
+    }
+    eprintln!("evaluating...");
+    let pkgs = flake::packages(sys, &eval, &f, attr)?;
+    mkdirs(&sys.layout.cache.join("eval"))?;
+    write_atomic(&file, &serde_json::to_vec(&pkgs)?)?;
+    Ok((pkgs, eval))
+}
+
+/// Realises what profiles need. With `only_check`, just reports whether it is all there.
+fn realise_packages(sys: &Sys, pkgs: &[Package], known: &Known, only_check: bool) -> Result<bool> {
+    let paths: Vec<StorePath> = pkgs
+        .iter()
+        .flat_map(Package::installed)
+        .map(|p| parse_abs(&p))
+        .collect::<Result<_>>()?;
+    if only_check {
+        for p in &paths {
+            if sys.store.info(p)?.is_none() {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    own::restore(sys, &paths)?;
+    realise::realise(sys, known, &paths)?;
+    Ok(true)
+}
+
+fn obtain(
+    sys: &Rc<Sys>,
+    r: &FlakeRef,
+    up: &Update,
+    attr: Option<&[String]>,
+) -> Result<Vec<Package>> {
+    let (pkgs, eval) = evaluate(sys, r, up, attr)?;
+    realise_packages(sys, &pkgs, &eval.state.known.borrow(), false)?;
+    Ok(pkgs)
+}
+
+fn config_ref(sys: &Sys) -> Result<FlakeRef> {
+    if !sys.layout.config.join("flake.nix").exists() {
+        bail!(
+            "no {} (run `pkg42 init` first)",
+            sys.layout.config.join("flake.nix").display()
+        );
+    }
+    Ok(FlakeRef::path(sys.layout.config.to_string_lossy()))
+}
+
+fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
+    let pkgs = obtain(sys, &config_ref(sys)?, up, None)?;
+    let m = Manifest::of(&pkgs);
+    sys.store.lock()?;
+    let n = gens::record(&sys.layout, &m)?;
+    let bins = switch(sys, n, &m)?;
+    println!(
+        "generation {n}: {} packages, {bins} commands",
+        m.names.len()
+    );
+    let shims = sys.layout.shims();
+    let on_path =
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == shims));
+    if !on_path {
+        let own = shims.join("pkg42");
+        let me = match own.exists() {
+            true => own.display().to_string(),
+            false => "pkg42".into(),
+        };
+        println!("add this to ~/.zshrc:  eval \"$({me} env)\"");
+    }
+    Ok(())
+}
+
+/// Switches to a generation; returns the number of commands.
+fn switch(sys: &Sys, n: u32, m: &Manifest) -> Result<usize> {
+    own::adopt(sys, m)?;
+    let bins = gens::activate(&sys.layout, n, m)?;
+    fhs::layer(&sys.layout, &[])?;
+    Ok(bins)
+}
+
+fn list(sys: &Sys) -> Result<()> {
+    let n = gens::current(&sys.layout).context("nothing installed yet")?;
+    for p in gens::manifest(&sys.layout, n)?.names {
+        println!("{p}");
+    }
+    Ok(())
+}
+
+/// Parses an installable; ids resolve to the inputs of the user's own flake first.
+fn installable(sys: &Sys, s: &str) -> Result<(FlakeRef, Vec<String>)> {
+    let (r, attr) = split_installable(s);
+    let r = if r.is_empty() { "." } else { r };
+    let local = r == "." || r == ".." || r.starts_with(['/', '.', '~']) || r.starts_with("path:");
+    if local {
+        let (p, dir) = r
+            .trim_start_matches("path:")
+            .split_once("?dir=")
+            .unwrap_or((r.trim_start_matches("path:"), ""));
+        let p = fs::canonicalize(p).with_context(|| format!("no such directory '{p}'"))?;
+        let mut f = FlakeRef::path(p.to_string_lossy());
+        f.dir = (!dir.is_empty()).then(|| dir.to_owned());
+        return Ok((f, attr));
+    }
+    let f = FlakeRef::parse(r)?;
+    if let Kind::Indirect { id } = &f.kind
+        && f.reference.is_none()
+        && f.rev.is_none()
+        && let Ok(text) = fs::read_to_string(sys.layout.config.join("flake.lock"))
+    {
+        let lock = Lock::parse(&text)?;
+        let node = lock
+            .walk(std::slice::from_ref(id))
+            .and_then(|k| lock.nodes.get(k));
+        if let Some(locked) = node.and_then(|n| n.locked.as_ref()) {
+            return Ok((FlakeRef::from_attrs(locked)?, attr));
+        }
+    }
+    Ok((f, attr))
+}
+
+fn get(sys: &Rc<Sys>, s: &str) -> Result<Package> {
+    let (r, attr) = installable(sys, s)?;
+    obtain(sys, &r, &Update::Nothing, Some(&attr))?
+        .pop()
+        .context("no such package")
+}
+
+fn build(sys: &Rc<Sys>, refs: &[String]) -> Result<()> {
+    let here = [".".to_owned()];
+    for s in if refs.is_empty() { &here[..] } else { refs } {
+        for p in get(sys, s)?.installed() {
+            println!(
+                "{}",
+                sys.layout
+                    .store()
+                    .join(p.trim_start_matches("/nix/store/"))
+                    .display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run(sys: &Rc<Sys>, args: &[String], fakeroot: bool) -> Result<()> {
+    let (s, rest) = args.split_first().context("run what?")?;
+    let rest = if rest.first().is_some_and(|a| a == "--") {
+        &rest[1..]
+    } else {
+        rest
+    };
+    let p = get(sys, s)?;
+    let paths = p.installed();
+    let bin = format!(
+        "{}/bin/{}",
+        paths.first().context("package has no output")?,
+        p.main
+    );
+    let argv: Vec<OsString> = std::iter::once(bin.into())
+        .chain(rest.iter().map(Into::into))
+        .collect();
+    runner::reenter(&argv, &paths, fakeroot)
+}
+
+fn shell(sys: &Rc<Sys>, args: &[String], fakeroot: bool) -> Result<()> {
+    let at = args.iter().position(|a| a == "-c").unwrap_or(args.len());
+    let mut path = Vec::new();
+    for s in &args[..at] {
+        path.extend(get(sys, s)?.installed());
+    }
+    let argv: Vec<OsString> = match args.get(at + 1..) {
+        Some(c) if !c.is_empty() => c.iter().map(Into::into).collect(),
+        _ => vec![std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())],
+    };
+    runner::reenter(&argv, &path, fakeroot)
+}
+
+fn generations(sys: &Sys) -> Result<()> {
+    let cur = gens::current(&sys.layout);
+    for n in gens::list(&sys.layout)? {
+        let m = gens::manifest(&sys.layout, n)?;
+        println!(
+            "{n}{} {}",
+            if Some(n) == cur { " *" } else { "  " },
+            m.names.join(" ")
+        );
+    }
+    Ok(())
+}
+
+fn rollback(sys: &Rc<Sys>, to: Option<&String>) -> Result<()> {
+    let cur = gens::current(&sys.layout).context("no generations yet")?;
+    let n = match to {
+        Some(s) => s
+            .parse()
+            .with_context(|| format!("'{s}' is not a generation number"))?,
+        None => gens::list(&sys.layout)?
+            .into_iter()
+            .rfind(|n| *n < cur)
+            .context("no earlier generation")?,
+    };
+    let m = gens::manifest(&sys.layout, n)?;
+    gens::restore_config(&sys.layout, n)?;
+    let paths: Vec<StorePath> = m.roots().map(|p| parse_abs(p)).collect::<Result<_>>()?;
+    own::restore(sys, &paths)?;
+    // Usually everything is in the store or the cache; locally built paths may need evaluation.
+    if realise::realise(sys, &Known::default(), &paths).is_err() {
+        obtain(sys, &config_ref(sys)?, &Update::Nothing, None)?;
+    }
+    sys.store.lock()?;
+    let bins = switch(sys, n, &m)?;
+    println!("generation {n}: {bins} commands");
+    Ok(())
+}
+
+fn gc(sys: &Sys, args: &[String]) -> Result<()> {
+    let keep = match args.iter().position(|a| a == "--keep") {
+        Some(i) => args
+            .get(i + 1)
+            .and_then(|s| s.parse().ok())
+            .context("--keep needs a number")?,
+        None => 3,
+    };
+    sys.store.lock()?;
+    let l = &sys.layout;
+    let used: Vec<u32> = gens::current(l)
+        .into_iter()
+        .chain(gens::active(l))
+        .collect();
+    for n in pure::expired(&gens::list(l)?, &used, keep) {
+        gens::remove(l, n)?;
+        println!("removed generation {n}");
+    }
+    let mut roots = BTreeSet::from([parse_abs(SANDBOX_SHELL)?]);
+    for n in gens::list(l)? {
+        for p in gens::manifest(l, n)?.roots() {
+            roots.insert(parse_abs(p)?);
+        }
+    }
+    let live = plan::closure(roots, |p| match sys.store.info(p)? {
+        Some(i) => i.refs(),
+        None => Ok(BTreeSet::new()),
+    })?;
+    let (mut count, mut freed) = (0, 0);
+    for name in sys.store.list()? {
+        match parse(&name) {
+            Ok(p) if live.contains(&p) && sys.store.info(&p)?.is_some() => {}
+            Ok(p) => {
+                freed += sys.store.info(&p)?.map_or(0, |i| i.nar_size);
+                sys.store.delete(&p)?;
+                count += 1;
+            }
+            Err(_) => crate::nar::remove_tree(&l.store().join(&name))?,
+        }
+    }
+    sys.store.sweep()?;
+    fhs::sweep(l)?;
+    println!("deleted {count} paths, freed {}", human(freed));
+    if args.iter().any(|a| a == "--cache") {
+        let size = gens::dir_size(&l.cache);
+        for d in ["sources", "build", "logs", "eval", "index"] {
+            crate::nar::remove_tree(&l.cache.join(d))?;
+        }
+        println!("cleared local caches, freed {}", human(size));
+    }
+    Ok(())
+}
+
+fn search(sys: &Sys, words: &[String]) -> Result<()> {
+    if words.is_empty() {
+        bail!("search for what?");
+    }
+    let channel = search_channel(sys);
+    let f = sys
+        .layout
+        .cache
+        .join("index")
+        .join(format!("{channel}.json"));
+    let fresh = fs::metadata(&f)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 7 * 86400));
+    if !fresh {
+        eprintln!("downloading the package index of {channel}...");
+        let body = sys.http.need(&format!(
+            "https://channels.nixos.org/{channel}/packages.json.br"
+        ))?;
+        let mut s = Vec::new();
+        decompress("br", body)?.read_to_end(&mut s)?;
+        let v: serde_json::Value = serde_json::from_slice(&s)?;
+        let slim: Vec<[&str; 3]> = v["packages"]
+            .as_object()
+            .context("unexpected index format")?
+            .iter()
+            .map(|(k, p)| {
+                [
+                    k.as_str(),
+                    p["version"].as_str().unwrap_or(""),
+                    p["meta"]["description"].as_str().unwrap_or(""),
+                ]
+            })
+            .collect();
+        mkdirs(&sys.layout.cache.join("index"))?;
+        write_atomic(&f, &serde_json::to_vec(&slim)?)?;
+    }
+    let index: Vec<[String; 3]> = serde_json::from_slice(&fs::read(&f)?)?;
+    let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let mut hits: Vec<(usize, &[String; 3])> = index
+        .iter()
+        .filter_map(|e| {
+            let name = e[0].to_lowercase();
+            let hay = format!("{name} {}", e[2].to_lowercase());
+            words.iter().all(|w| hay.contains(w)).then(|| {
+                let rank = if name == words[0] {
+                    0
+                } else if name.starts_with(&words[0]) {
+                    1
+                } else if name.contains(&words[0]) {
+                    2
+                } else {
+                    3
+                };
+                (rank, e)
+            })
+        })
+        .collect();
+    hits.sort_by(|a, b| (a.0, a.1[0].len(), &a.1[0]).cmp(&(b.0, b.1[0].len(), &b.1[0])));
+    for (_, [name, version, desc]) in hits.iter().take(40) {
+        println!("{name} {version}\n    {desc}");
+    }
+    if hits.len() > 40 {
+        println!("... and {} more", hits.len() - 40);
+    }
+    Ok(())
+}
+
+/// Channel matching the nixpkgs branch of the user's flake.
+fn search_channel(sys: &Sys) -> String {
+    fs::read_to_string(sys.layout.config.join("flake.lock"))
+        .ok()
+        .and_then(|s| Lock::parse(&s).ok())
+        .and_then(|l| {
+            let o = l
+                .nodes
+                .get(l.walk(&["nixpkgs".to_owned()])?)?
+                .original
+                .clone()?;
+            Some(o.get("ref")?.as_str()?.to_owned())
+        })
+        .filter(|b| b.starts_with("nixos-"))
+        .unwrap_or_else(|| "nixos-unstable".into())
+}
+
+fn doctor(sys: &Sys) -> Result<()> {
+    let l = &sys.layout;
+    let mut bad = 0;
+    let mut check = |what: &str, r: std::result::Result<String, String>| match r {
+        Ok(m) => println!("ok    {what}: {m}"),
+        Err(m) => {
+            bad += 1;
+            println!("FAIL  {what}: {m}");
+        }
+    };
+    check(
+        "user namespaces",
+        Command::new("bwrap")
+            .args([
+                "--unshare-user",
+                "--unshare-net",
+                "--ro-bind",
+                "/",
+                "/",
+                "true",
+            ])
+            .output()
+            .map_err(|e| format!("bwrap: {e}"))
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok("bwrap works".into())
+                } else {
+                    Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                }
+            }),
+    );
+    check(
+        "FHS view",
+        Command::new("/proc/self/exe")
+            .arg0("pkg42")
+            .arg(runner::PROBE)
+            .output()
+            .map_err(|e| e.to_string())
+            .and_then(|o| {
+                if o.status.success() {
+                    Ok("overlay mounts work".into())
+                } else {
+                    Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                }
+            }),
+    );
+    check(
+        "git",
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map_err(|e| e.to_string())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()),
+    );
+    for (what, dir) in [
+        ("store", &l.root),
+        ("cache", &l.cache),
+        ("config", &l.config),
+        ("state", &l.state),
+    ] {
+        check(
+            what,
+            probe(dir)
+                .map(|s| format!("{} ({s} free)", dir.display()))
+                .map_err(|e| format!("{}: {e:#}", dir.display())),
+        );
+    }
+    check(
+        "binary cache",
+        sys.http
+            .text(&format!("{}/nix-cache-info", crate::substitute::CACHE))
+            .map_err(|e| format!("{e:#}"))
+            .and_then(|t| {
+                t.map(|_| crate::substitute::CACHE.to_owned())
+                    .ok_or_else(|| "unavailable".into())
+            }),
+    );
+    check(
+        "pkg42 itself",
+        Ok(own::installed(l).unwrap_or_else(|| "not installed by its own profile".into())),
+    );
+    let home = gens::dir_size(&l.config) + gens::dir_size(&l.state);
+    check(
+        "home usage",
+        if home < 50 << 20 {
+            Ok(human(home))
+        } else {
+            Err(format!("{} (over 50 MiB)", human(home)))
+        },
+    );
+    if let Some(n) = gens::current(l) {
+        let missing = gens::manifest(l, n)?
+            .roots()
+            .map(|p| Ok(sys.store.info(&parse_abs(p)?)?.is_none()))
+            .collect::<Result<Vec<bool>>>()?
+            .into_iter()
+            .filter(|m| *m)
+            .count();
+        check(
+            "profile",
+            if missing == 0 {
+                Ok(format!("generation {n} complete"))
+            } else {
+                Err(format!("{missing} packages missing: run `pkg42 sync`"))
+            },
+        );
+    }
+    if bad > 0 {
+        bail!("{bad} problem(s)");
+    }
+    Ok(())
+}
+
+/// Writes a file to `dir` and returns the free space.
+fn probe(dir: &Path) -> Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+    mkdirs(dir)?;
+    let f = dir.join(format!(".probe-{}", std::process::id()));
+    fs::write(&f, b"x")?;
+    fs::remove_file(&f)?;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: `c` is a valid C string and `s` is writable.
+    let s = unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut s) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        s
+    };
+    Ok(human(s.f_bavail * s.f_frsize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::template;
+
+    #[test]
+    fn template_with_and_without_itself() {
+        let t = template(Some("git+file:///x"));
+        assert!(t.contains("inputs.pkg42.url = \"git+file:///x\";\n"));
+        assert!(t.contains("inherit (inputs.pkg42.packages.${system}) pkg42;\n"));
+        assert!(!t.contains("@self") && !t.contains("@url@"));
+        assert!(!template(None).contains("pkg42 ="));
+        assert!(!template(None).contains("inputs.pkg42"));
+    }
+}

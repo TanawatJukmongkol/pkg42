@@ -1,0 +1,33 @@
+[package]
+name = "pkg42"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Rootless, flake-based package manager on the snix Nix evaluator, built for 42 workstations"
+
+[dependencies]
+snix-eval = { path = "vendor/snix-eval", default-features = false, features = ["impure"] }
+nix-compat = { git = "https://git.snix.dev/snix/snix.git", rev = "6b29db25b568b7564947c86b330273ff2e9214d9", default-features = false, features = ["hashbrown", "serde"] }
+anyhow = "1"
+brotli-decompressor = "5"
+bstr = "1"
+bytes = "1"
+data-encoding = "2"
+flate2 = "1"
+bzip2 = "0.6"
+liblzma = { version = "0.4", features = ["static"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
+thiserror = "2"
+ureq = "3"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"

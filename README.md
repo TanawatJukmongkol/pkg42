@@ -1,0 +1,142 @@
+# pkg42
+
+A rootless, flake-based package manager for 42 workstations, built on the
+[snix](https://snix.dev) Nix evaluator. It is not a wrapper around Nix: there is
+no daemon, no `/nix` on the host, no database and no root.
+
+Licensed under GPL-3.0-only (see `LICENSE`).
+
+## Install
+
+    make              # private Rust toolchain in .toolchain, build in target
+    make install      # one 8 MB binary in ~/.local/bin
+    pkg42 doctor
+    pkg42 init
+    echo 'eval "$(pkg42 env)"' >> ~/.zshrc
+
+## Use
+
+    pkg42 search ripgrep
+    pkg42 add ripgrep jq          pkg42 remove jq
+    pkg42 run nixpkgs#cowsay -- hi
+    pkg42 shell nixpkgs#gdb nixpkgs#valgrind
+    pkg42 build .#thing           # any flake; builds locally if not cached
+    pkg42 update                  pkg42 rollback
+    pkg42 gc --keep 3
+    pkg42 sync                    # after a sgoinfre wipe, or on a new workstation
+
+Your profile is the flake in `~/.config/pkg42`. Everything under
+`packages.x86_64-linux` is installed. `add` and `remove` only edit
+`packages.json`; put your own derivations in `flake.nix`.
+
+## Where things live
+
+| Location | Contents | If it disappears |
+|---|---|---|
+| `~/.config/pkg42` (home) | `flake.nix`, `flake.lock`, `packages.json` | this is the source of truth: keep it in git |
+| `~/.local/share/pkg42` (home) | generations (text), shims (links) | `pkg42 sync` |
+| `~/sgoinfre/pkg42` (NFS) | the store and profiles | `pkg42 sync` downloads it again |
+| `~/goinfre/.pkg42-cache` (local) | flake sources, build directories, logs, indexes, FHS layers | made again on demand |
+
+Override with `PKG42_CONFIG`, `PKG42_STATE`, `PKG42_ROOT`, `PKG42_CACHE`.
+
+## How it works
+
+    flake.nix + flake.lock
+      -> core/lock       lock graph (pure; effects through a Resolver trait)
+      -> eval            snix-eval, pure mode: only store paths are readable
+      -> realise         substitute from cache.nixos.org, else build
+      -> build           bubblewrap sandbox
+      -> generation      merged symlink tree, shims, rollback
+      -> fhs             layer of links for this workstation
+      -> runner          namespaces: the FHS view
+
+* `src/core` is pure: no files, network, clock or environment. The rest is the
+  imperative shell. Evaluation only *describes* work; nothing is copied or
+  downloaded until `realise`, except import-from-derivation.
+* Paths are computed exactly as Nix does, so the official binary cache works.
+  Downloads need a valid `cache.nixos.org` signature and a matching NAR hash.
+* A path is valid once its record exists in `var/pkg42/info`. Records are written
+  by atomic rename, after those of all references, so a killed run resumes
+  cleanly. One `flock` serialises writers across workstations.
+
+## A normal Linux system
+
+Installed commands and `pkg42 shell` run in a view of the host in which packages
+are where the FHS puts them. `/nix` holds only the store.
+
+| Path | Contents |
+|---|---|
+| `/usr/local` | packages, then the host's `/usr/local` |
+| `/usr` | the host's `/usr`; packages fill the gaps, so `#!/usr/bin/fish` works |
+| `/etc` | the host's `/etc`; packages fill the gaps |
+| everything else | the host's |
+
+Host programs never change, and `/usr/bin/python3` stays the host's even if you
+install another one. The view costs about 5 ms per command. It is fixed when it
+starts: packages added later are found through `PATH` only, upgrades need a new
+shell. Outside the view nothing changes except the commands in `PATH`; without
+root there is no other way.
+
+### Programs not built by Nix
+
+In the view `/lib64/ld-linux-x86-64.so.2` is a small loader (`loader/ld.rs`) that
+does the job of nix-ld without environment variables. It starts a program with
+the host's dynamic loader, unless the program asks for a library or a symbol
+version (such as `GLIBC_2.38`) that only Nix has. Then it uses Nix's glibc, with
+Nix's libraries first and the host's for the rest.
+
+* The Nix libraries are the `loader` list in your `flake.nix`, plus the `lib`
+  directories of installed packages. Add what your programs need.
+* `PKG42_LD=nix` or `PKG42_LD=host` forces one, for example when only a plugin
+  needs the newer glibc: the loader looks at the program, not at its libraries.
+* What the host's compilers build in the view links against the host's glibc, so
+  it also runs outside and on other workstations.
+* To link against libraries from packages use the compiler from nixpkgs: they
+  usually need a newer glibc than the host's.
+
+Local builds do not use the view. They stay isolated, so that results match the
+binary cache.
+
+## Interrupted sessions
+
+A 42 session can be killed at any moment. Every step survives SIGKILL: profiles
+are switched by rename, records are written last and removed first, builders die
+with pkg42, and leftovers are removed by the next run.
+
+## Local builds
+
+Builds run in user, mount, pid, ipc, uts and network namespaces. They see their
+declared inputs, a static `/bin/sh`, and nothing of the host. Only fixed-output
+derivations get network access. Builds run on goinfre; results go to the store.
+
+* `__fakeroot = "1";` in a derivation maps its builder to uid 0. Only one uid is
+  mapped, so `chown` to other users fails; use nixpkgs' `fakeroot` for that.
+* `pkg42 shell --fakeroot` and `run --fakeroot` do the same for commands.
+* Extended attributes are hidden from builders (seccomp), because NFSv4 ACLs on
+  sgoinfre break `cp -p`.
+
+## Limits
+
+* x86_64-linux only. No content-addressed derivations, `builtins.getFlake`,
+  relative `path:` inputs, zip inputs, `nix develop`, or output checks such as
+  `allowedReferences`.
+* Evaluation is pure: no environment, no `currentSystem`, no unlocked fetches.
+  For unfree packages use `import nixpkgs { config.allowUnfree = true; }`.
+* `/usr`, `/usr/local` and, if packages add to it, `/etc` are read-only overlays.
+  Host updates while a view is open may not show up in it.
+* Inside the view setuid programs (`sudo`, `ping`) do not work, and GPU
+  programs may need a GL wrapper.
+* `gc` cannot see programs running on other workstations, nor results of
+  `run`, `shell` and `build`, which are not roots.
+* Evaluating nixpkgs takes 1-4 s and up to about 1 GB of memory; results are
+  cached per lock.
+
+## Development
+
+    make test
+    make lint
+    scripts/fhs-test.sh      # the view and the loader; needs the network
+    scripts/crash-test.sh    # SIGKILL at awkward moments; needs the network
+
+`vendor/snix-eval` is snix-eval with a small patch, see its `PKG42-CHANGES.md`.

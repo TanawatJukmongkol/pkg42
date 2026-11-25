@@ -247,12 +247,17 @@ fn shims(dir: &Path, names: &BTreeSet<String>) -> Result<()> {
         if e.file_name() == "pkg42" {
             continue;
         }
-        let stale = !names.contains(&*e.file_name().to_string_lossy());
+        let name = e.file_name().to_string_lossy().into_owned();
+        // Hidden commands are the insides of wrappers.
+        let stale = !names.contains(&name) || name.starts_with('.');
         if e.file_type()?.is_symlink() && (stale || fs::read_link(e.path())? != exe) {
             fs::remove_file(e.path())?;
         }
     }
-    for n in names.iter().filter(|n| *n != "pkg42") {
+    for n in names
+        .iter()
+        .filter(|n| *n != "pkg42" && !n.starts_with('.'))
+    {
         let p = dir.join(n);
         if fs::symlink_metadata(&p).is_err() {
             symlink(&exe, &p).with_context(|| format!("creating shim {}", p.display()))?;

@@ -3,6 +3,7 @@ use crate::core::sandbox::{self, BuildBox};
 use crate::fetch::Scratch;
 use crate::http::decompress;
 use crate::nar;
+use crate::progress::Progress;
 use crate::realise;
 use crate::store::{Info, mkdirs, sri};
 use crate::sys::Sys;
@@ -395,6 +396,7 @@ fn execute(sys: &Sys, drv: &Derivation, args: &[OsString]) -> Result<()> {
         unsafe { libc::close(fd) };
     }
     let mut child = child.context("running bwrap")?;
+    let progress = (!sys.verbose).then(|| Progress::start(&drv.name().to_string()));
     let mut tail: VecDeque<String> = VecDeque::new();
     let mut lines = BufReader::new(rd);
     let mut line = Vec::new();
@@ -404,6 +406,9 @@ fn execute(sys: &Sys, drv: &Derivation, args: &[OsString]) -> Result<()> {
         if sys.verbose {
             eprintln!("{}> {text}", drv.name());
         }
+        if let Some(p) = &progress {
+            p.line(&text);
+        }
         if tail.len() == 25 {
             tail.pop_front();
         }
@@ -411,6 +416,7 @@ fn execute(sys: &Sys, drv: &Derivation, args: &[OsString]) -> Result<()> {
         line.clear();
     }
     let status = child.wait()?;
+    drop(progress);
     if !status.success() {
         let tail: Vec<String> = tail.into_iter().map(|l| format!("  {l}")).collect();
         bail!(

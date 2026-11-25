@@ -5,7 +5,7 @@ set -u
 PKG42=$(realpath "${1:-$HOME/goinfre/.pkg42-build/target/release/pkg42}")
 ID=pkg42-fhs-test-$$
 W=$(mktemp -d)
-export PKG42_CONFIG=$W/config PKG42_STATE=$W/state
+export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
 fails=0
 cleanup() { chmod -R u+w "$PKG42_ROOT" "$PKG42_CACHE" 2>/dev/null; rm -rf "$PKG42_ROOT" "$PKG42_CACHE" "$W"; }
@@ -123,6 +123,20 @@ kept_complete() {
     done
 }
 ok "sgoinfre is complete by itself" kept_complete
+
+echo "# the desktop"
+D=$XDG_DATA_HOME
+ok "add a program with a launcher" "$PKG42" add htop
+ok "its launcher is installed" sh -c "grep -q '^Exec=$PKG42_STATE/bin/htop' $D/applications/htop.desktop"
+ok "... and its icon" sh -c "ls $D/icons/*htop* $D/icons/hicolor/*/apps/*htop* 2>/dev/null | grep -q . && find -L $D/icons -name '*htop*' -type f | grep -q ."
+ok "the launcher works" sh -c "cmd=\$(sed -n 's/^Exec=//p' $D/applications/htop.desktop | head -1); \$cmd --version"
+echo mine >"$D/applications/mine.desktop"
+ok "remove" "$PKG42" remove htop
+ok "its files are gone, the user's stay" sh -c "[ ! -e $D/applications/htop.desktop ] && [ \$(cat $D/applications/mine.desktop) = mine ] && ! find $D/icons -name '*htop*' | grep -q ."
+echo mine >"$D/applications/htop.desktop"
+ok "a launcher of the user's is not replaced" sh -c "$PKG42 add htop >/dev/null && [ \$(cat $D/applications/htop.desktop) = mine ] && $PKG42 remove htop >/dev/null && [ \$(cat $D/applications/htop.desktop) = mine ]"
+ok "list shows sizes" sh -c "$PKG42 list | grep -E '^(hello|fish).*[0-9.]+ (KiB|MiB|GiB) +[0-9.]+ (KiB|MiB|GiB)\$' && $PKG42 list | tail -1 | grep -E 'packages +[0-9.]+ (MiB|GiB)'"
+ok "list -q" sh -c "$PKG42 list -q | grep -x 'hello-.*'"
 
 echo "# robustness"
 ok "packages added in an open shell" v "! type pipes-rs 2>/dev/null && $PKG42 add pipes-rs && hash -r && pipes-rs --version"

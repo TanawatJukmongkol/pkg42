@@ -3,7 +3,9 @@
 //! `core` is pure; everything else is the imperative shell around it.
 mod build;
 mod commands;
+mod complete;
 mod core;
+mod desktop;
 mod devenv;
 mod eval;
 mod fetch;

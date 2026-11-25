@@ -5,7 +5,7 @@ set -u
 PKG42=$(realpath "${1:-$HOME/goinfre/.pkg42-build/target/release/pkg42}")
 ID=pkg42-crash-test-$$
 W=$(mktemp -d)
-export PKG42_CONFIG=$W/config PKG42_STATE=$W/state
+export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
 fails=0
 cleanup() { chmod -R u+w "$PKG42_ROOT" "$PKG42_CACHE" 2>/dev/null; rm -rf "$PKG42_ROOT" "$PKG42_CACHE" "$W"; }

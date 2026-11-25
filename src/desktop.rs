@@ -1,0 +1,277 @@
+//! Launchers and icons of installed packages, where the desktop finds them: in
+//! $XDG_DATA_HOME, since the desktop cannot see /nix. Launchers start commands
+//! through the shims; icons are links into the store on sgoinfre.
+//!
+//! Files that pkg42 did not write are never touched.
+use crate::generation::Manifest;
+use crate::layout::Layout;
+use crate::store::{mkdirs, write_atomic};
+use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Item {
+    File(String),
+    Link(PathBuf),
+}
+
+/// What pkg42 wrote, relative to $XDG_DATA_HOME.
+fn owned_list(l: &Layout) -> PathBuf {
+    l.state.join("desktop.json")
+}
+
+fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = rel.join(e.file_name());
+        match fs::metadata(e.path()) {
+            Ok(m) if m.is_dir() => walk(&e.path(), &p, out),
+            Ok(_) => out.push(p),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Program of an Exec line, and where the rest starts.
+fn program(exec: &str) -> Option<(usize, usize)> {
+    let mut at = 0;
+    loop {
+        let rest = &exec[at..];
+        let start = at + (rest.len() - rest.trim_start().len());
+        let rest = &exec[start..];
+        let len = match rest.strip_prefix('"') {
+            Some(q) => q.find('"')? + 2,
+            None => rest.find(char::is_whitespace).unwrap_or(rest.len()),
+        };
+        let word = &exec[start..start + len];
+        // `env A=1 program`
+        if word == "env" || (word.contains('=') && !word.starts_with('"')) {
+            at = start + len;
+            if at >= exec.len() {
+                return None;
+            }
+            continue;
+        }
+        return Some((start, start + len));
+    }
+}
+
+/// A launcher, made to work outside the view.
+pub fn rewrite(text: &str, shims: &Path, bins: &BTreeSet<String>, store: &Path) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let fixed = match line.split_once('=') {
+            // The desktop would ask D-Bus, and nothing there knows the program.
+            Some(("DBusActivatable", _)) => continue,
+            Some((k @ ("Exec" | "TryExec"), v)) => match program(v) {
+                Some((a, b)) => {
+                    let word = v[a..b].trim_matches('"');
+                    let name = word.rsplit('/').next().unwrap_or(word);
+                    let ours =
+                        (word == name || word.starts_with("/nix/store/")) && bins.contains(name);
+                    if ours {
+                        let shim = shims.join(name).display().to_string();
+                        let shim = if shim.contains(char::is_whitespace) {
+                            format!("\"{shim}\"")
+                        } else {
+                            shim
+                        };
+                        format!("{k}={}{shim}{}", &v[..a], &v[b..])
+                    } else {
+                        line.to_owned()
+                    }
+                }
+                None => line.to_owned(),
+            },
+            Some((k @ "Icon", v)) if v.starts_with("/nix/store/") => {
+                format!("{k}={}", store.join(&v["/nix/store/".len()..]).display())
+            }
+            _ => line.to_owned(),
+        };
+        out += &fixed;
+        out.push('\n');
+    }
+    out
+}
+
+/// Makes the launchers and icons match the profile.
+pub fn install(l: &Layout, m: &Manifest, bins: &BTreeSet<String>) -> Result<()> {
+    let mut want: BTreeMap<PathBuf, Item> = BTreeMap::new();
+    for path in &m.paths {
+        let root = l.store().join(path.trim_start_matches("/nix/store/"));
+        let mut apps = Vec::new();
+        walk(&root.join("share/applications"), Path::new(""), &mut apps);
+        apps.retain(|p| p.extension().is_some_and(|e| e == "desktop"));
+        if apps.is_empty() {
+            // Icon themes on their own would be thousands of links.
+            continue;
+        }
+        for a in apps {
+            let Ok(text) = fs::read_to_string(root.join("share/applications").join(&a)) else {
+                continue;
+            };
+            let text = rewrite(&text, &l.shims(), bins, &l.store());
+            let to = Path::new("applications").join(&a);
+            want.entry(to).or_insert(Item::File(text));
+        }
+        for (dir, to) in [("share/icons", "icons"), ("share/pixmaps", "icons")] {
+            let mut icons = Vec::new();
+            walk(&root.join(dir), Path::new(""), &mut icons);
+            for i in icons {
+                let target = root.join(dir).join(&i);
+                want.entry(Path::new(to).join(&i))
+                    .or_insert(Item::Link(target));
+            }
+        }
+    }
+    let old: BTreeSet<PathBuf> = fs::read(owned_list(l))
+        .ok()
+        .and_then(|s| serde_json::from_slice(&s).ok())
+        .unwrap_or_default();
+    // Everything that may become ours is recorded before it exists.
+    let all: BTreeSet<PathBuf> = old.iter().chain(want.keys()).cloned().collect();
+    mkdirs(&l.state)?;
+    write_atomic(&owned_list(l), &serde_json::to_vec(&all)?)?;
+    let mut mine = BTreeSet::new();
+    let mut changed = false;
+    for (rel, item) in &want {
+        let at = l.data.join(rel);
+        let current = match fs::symlink_metadata(&at) {
+            Err(_) => None,
+            Ok(m) if m.file_type().is_symlink() => fs::read_link(&at).ok().map(Item::Link),
+            Ok(_) => fs::read_to_string(&at).ok().map(Item::File),
+        };
+        if current.is_some() && !old.contains(rel) {
+            // The user's.
+            continue;
+        }
+        mine.insert(rel.clone());
+        if current.as_ref() == Some(item) {
+            continue;
+        }
+        changed = true;
+        if let Some(d) = at.parent() {
+            mkdirs(d)?;
+        }
+        match item {
+            Item::File(text) => write_atomic(&at, text.as_bytes())?,
+            Item::Link(target) => {
+                let tmp = at.with_file_name(format!(".pkg42-{}", std::process::id()));
+                let _ = fs::remove_file(&tmp);
+                symlink(target, &tmp)?;
+                fs::rename(&tmp, &at)?;
+            }
+        }
+    }
+    for rel in old.difference(&mine) {
+        let at = l.data.join(rel);
+        if fs::symlink_metadata(&at).is_ok() {
+            changed = true;
+            fs::remove_file(&at)?;
+            // Empty directories we may have made.
+            let mut d = at.parent();
+            while let Some(p) = d.filter(|p| *p != l.data && p.starts_with(&l.data)) {
+                if fs::remove_dir(p).is_err() {
+                    break;
+                }
+                d = p.parent();
+            }
+        }
+    }
+    write_atomic(&owned_list(l), &serde_json::to_vec(&mine)?)?;
+    if changed {
+        refresh(&l.data);
+    }
+    Ok(())
+}
+
+/// Tells the desktop, if the host has the tools for it.
+fn refresh(data: &Path) {
+    let apps = data.join("applications");
+    let _ = Command::new("update-desktop-database")
+        .arg("-q")
+        .arg(&apps)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // Bumping the directory's time makes desktops look again.
+    touch(&data.join("icons"));
+}
+
+fn touch(p: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return;
+    };
+    // SAFETY: `c` is a valid C string; null times mean now.
+    unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GHOSTTY: &str = "[Desktop Entry]\nName=Ghostty\nTryExec=/nix/store/abc-ghostty/bin/ghostty\nExec=/nix/store/abc-ghostty/bin/ghostty --gtk-single-instance=true\nIcon=com.mitchellh.ghostty\nDBusActivatable=true\n\n[Desktop Action new-window]\nExec=env A=1 ghostty -e x\n";
+
+    #[test]
+    fn launchers_use_shims() {
+        let bins = BTreeSet::from(["ghostty".to_owned()]);
+        let t = rewrite(GHOSTTY, Path::new("/h/bin"), &bins, Path::new("/s"));
+        assert!(t.contains("\nTryExec=/h/bin/ghostty\n"));
+        assert!(t.contains("\nExec=/h/bin/ghostty --gtk-single-instance=true\n"));
+        assert!(t.contains("\nExec=env A=1 /h/bin/ghostty -e x\n"));
+        assert!(!t.contains("DBusActivatable"));
+        assert!(t.contains("Icon=com.mitchellh.ghostty\n"));
+        let other = rewrite(
+            "Exec=firefox %u\nIcon=/nix/store/x/i.png\n",
+            Path::new("/h"),
+            &bins,
+            Path::new("/s"),
+        );
+        assert_eq!(other, "Exec=firefox %u\nIcon=/s/x/i.png\n");
+        assert_eq!(program("\"/a b/c\" d"), Some((0, 8)));
+        assert_eq!(program("env"), None);
+    }
+
+    #[test]
+    fn installs_and_removes_only_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().display().to_string();
+        let l = Layout::from_env(|k| (k == "HOME").then(|| home.clone())).unwrap();
+        let pkg = l.store().join("abc-ghostty");
+        fs::create_dir_all(pkg.join("share/applications")).unwrap();
+        fs::create_dir_all(pkg.join("share/icons/hicolor/16x16/apps")).unwrap();
+        fs::write(pkg.join("share/applications/g.desktop"), GHOSTTY).unwrap();
+        fs::write(pkg.join("share/icons/hicolor/16x16/apps/g.png"), "png").unwrap();
+        let user = l.data.join("applications/mine.desktop");
+        fs::create_dir_all(user.parent().unwrap()).unwrap();
+        fs::write(&user, "keep").unwrap();
+        let taken = l.data.join("applications/g.desktop");
+        let m = Manifest {
+            paths: vec!["/nix/store/abc-ghostty".into()],
+            ..Manifest::default()
+        };
+        let bins = BTreeSet::from(["ghostty".to_owned()]);
+        install(&l, &m, &bins).unwrap();
+        assert!(
+            fs::read_to_string(&taken)
+                .unwrap()
+                .contains("/.local/share/pkg42/bin/ghostty")
+        );
+        let icon = l.data.join("icons/hicolor/16x16/apps/g.png");
+        assert_eq!(fs::read_to_string(&icon).unwrap(), "png");
+        install(&l, &Manifest::default(), &bins).unwrap();
+        assert!(!taken.exists() && fs::symlink_metadata(&icon).is_err());
+        assert!(!l.data.join("icons/hicolor").exists());
+        assert_eq!(fs::read_to_string(&user).unwrap(), "keep");
+        // A file of the user's with the same name stays the user's.
+        fs::write(&taken, "theirs").unwrap();
+        install(&l, &m, &bins).unwrap();
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "theirs");
+        install(&l, &Manifest::default(), &bins).unwrap();
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "theirs");
+    }
+}

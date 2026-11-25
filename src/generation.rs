@@ -211,6 +211,10 @@ pub fn activate(l: &Layout, n: u32, m: &Manifest) -> Result<usize> {
         },
     };
     shims(&l.shims(), &bins)?;
+    // A desktop without launchers is no reason to fail.
+    if let Err(e) = crate::desktop::install(l, m, &bins) {
+        eprintln!("warning: launchers for the desktop: {e:#}");
+    }
     Ok(bins.len())
 }
 

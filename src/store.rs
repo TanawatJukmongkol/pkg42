@@ -377,6 +377,7 @@ mod tests {
             state: dir.join("s"),
             root: dir.join("r"),
             cache: dir.join("t"),
+            data: dir.join("d"),
         };
         let s = Store::open(&l);
         s.lock().unwrap();
@@ -454,6 +455,7 @@ mod tests {
             state: dir.join("s"),
             root: dir.join("r"),
             cache: dir.join("t"),
+            data: dir.join("d"),
         })
     }
 

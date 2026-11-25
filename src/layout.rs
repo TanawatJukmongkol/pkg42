@@ -11,6 +11,8 @@ pub struct Layout {
     pub root: PathBuf,
     /// sources, build directories, indexes (goinfre: fast, local, disposable)
     pub cache: PathBuf,
+    /// $XDG_DATA_HOME: launchers and icons for the desktop
+    pub data: PathBuf,
 }
 
 impl Layout {
@@ -23,6 +25,7 @@ impl Layout {
             state: or("PKG42_STATE", home.join(".local/share/pkg42")),
             root: or("PKG42_ROOT", home.join("sgoinfre/pkg42")),
             cache: or("PKG42_CACHE", home.join("goinfre/.pkg42-cache")),
+            data: or("XDG_DATA_HOME", home.join(".local/share")),
         })
     }
 

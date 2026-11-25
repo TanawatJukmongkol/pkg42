@@ -5,7 +5,7 @@ set -u
 cd "$(dirname "$0")/.."
 ID=pkg42-self-test-$$
 W=$(mktemp -d)
-export PKG42_CONFIG=$W/config PKG42_STATE=$W/state PKG42_MIRROR=$W/pkg42.git
+export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data PKG42_MIRROR=$W/pkg42.git
 export PKG42_BIN=$W/bin
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
 P=$PKG42_STATE/bin/pkg42

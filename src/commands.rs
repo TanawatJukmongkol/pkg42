@@ -24,7 +24,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
@@ -37,7 +37,7 @@ pkg42 - rootless flake package manager for 42 workstations
   remove NAME...           remove packages
   sync                     make the store match the flake (also after a wipe)
   update [INPUT...]        update flake inputs, then sync
-  list                     installed packages
+  list [-q]                installed packages and their sizes (-q: names only)
   search TEXT              search nixpkgs
   run REF#PKG [ARGS...]    run a package without installing it
   shell REF#PKG... [-c CMD...]   shell (or command) with packages in PATH
@@ -72,6 +72,7 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
     let cmd = args.remove(0);
     // `run` and `shell` pass trailing words through: only look at leading options there.
     let own = match cmd.as_str() {
+        "complete" => 0,
         "run" | "shell" | "develop" => args
             .iter()
             .take_while(|a| a.starts_with('-') && *a != "-c")
@@ -101,7 +102,8 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
                 Update::Only(&args)
             },
         ),
-        "list" | "ls" => list(&sys),
+        "list" | "ls" => list(&sys, args.iter().any(|a| a == "-q")),
+        "complete" => crate::complete::run(&sys, args.get(1..).unwrap_or(&[])),
         "search" => search(&sys, &args),
         "run" => run(&sys, &args, fakeroot),
         "shell" => shell(&sys, &args, fakeroot),
@@ -374,11 +376,69 @@ fn switch(sys: &Sys, n: u32, m: &Manifest) -> Result<usize> {
     Ok(bins)
 }
 
-fn list(sys: &Sys) -> Result<()> {
-    let n = gens::current(&sys.layout).context("nothing installed yet")?;
-    for p in gens::manifest(&sys.layout, n)?.names {
-        println!("{p}");
+/// Packages and what they take up on sgoinfre.
+fn list(sys: &Sys, names_only: bool) -> Result<()> {
+    let l = &sys.layout;
+    let n = gens::current(l).context("nothing installed yet")?;
+    let m = gens::manifest(l, n)?;
+    if names_only {
+        for p in m.names {
+            println!("{p}");
+        }
+        return Ok(());
     }
+    // Outputs are named after their package: hello-2.12, hello-2.12-man.
+    let of = |name: &str| -> Vec<String> {
+        m.paths
+            .iter()
+            .filter(|p| {
+                let base = p.trim_start_matches("/nix/store/");
+                let pname = base.split_once('-').map_or("", |(_, n)| n);
+                pname == name || pname.starts_with(&format!("{name}-"))
+            })
+            .cloned()
+            .collect()
+    };
+    let mut rows: Vec<(String, Vec<String>)> = m.names.iter().map(|n| (n.clone(), of(n))).collect();
+    if !m.loader.is_empty() {
+        rows.push(("(libraries for other programs)".into(), m.loader.clone()));
+    }
+    if !m.drivers.is_empty() {
+        rows.push(("(graphics drivers)".into(), m.drivers.clone()));
+    }
+    let mut closures = Vec::new();
+    for (_, paths) in &rows {
+        let roots = paths
+            .iter()
+            .map(|p| parse_abs(p))
+            .collect::<Result<Vec<_>>>()?;
+        closures.push(sys.store.closure(roots).ok());
+    }
+    let mut users: std::collections::HashMap<&StorePath, usize> = Default::default();
+    for c in closures.iter().flatten() {
+        for p in c {
+            *users.entry(p).or_default() += 1;
+        }
+    }
+    let size = |p: &StorePath| sys.store.kept(p).ok().flatten().map_or(0, |i| i.nar_size);
+    let width = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+    println!("{:width$}  {:>10}  {:>10}", "", "with deps", "only its");
+    for ((name, _), c) in rows.iter().zip(&closures) {
+        match c {
+            Some(c) => {
+                let all: u64 = c.iter().map(size).sum();
+                let own: u64 = c.iter().filter(|p| users[p] == 1).map(size).sum();
+                println!("{name:width$}  {:>10}  {:>10}", human(all), human(own));
+            }
+            None => println!("{name:width$}  {:>10}", "missing: run `pkg42 sync`"),
+        }
+    }
+    let total: u64 = users.keys().map(|p| size(p)).sum();
+    println!(
+        "{:width$}  {:>10}",
+        format!("{} packages", m.names.len()),
+        human(total)
+    );
     Ok(())
 }
 
@@ -576,16 +636,12 @@ fn gc(sys: &Sys, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn search(sys: &Sys, words: &[String]) -> Result<()> {
-    if words.is_empty() {
-        bail!("search for what?");
-    }
+/// The package index of the user's nixpkgs: [name, version, description].
+/// Downloaded if older than a week.
+pub fn index(sys: &Sys) -> Result<PathBuf> {
     let channel = search_channel(sys);
-    let f = sys
-        .layout
-        .cache
-        .join("index")
-        .join(format!("{channel}.json"));
+    let dir = sys.layout.cache.join("index");
+    let f = dir.join(format!("{channel}.json"));
     let fresh = fs::metadata(&f)
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 7 * 86400));
@@ -609,9 +665,37 @@ fn search(sys: &Sys, words: &[String]) -> Result<()> {
                 ]
             })
             .collect();
-        mkdirs(&sys.layout.cache.join("index"))?;
+        mkdirs(&dir)?;
+        let mut names: Vec<&str> = slim.iter().map(|e| e[0]).collect();
+        names.sort_unstable();
+        write_atomic(&names_file(&f), (names.join("\n") + "\n").as_bytes())?;
         write_atomic(&f, &serde_json::to_vec(&slim)?)?;
     }
+    Ok(f)
+}
+
+/// Sorted names only, for completion.
+pub fn names_file(index: &Path) -> PathBuf {
+    index.with_extension("names")
+}
+
+/// Where the index would be, without downloading it.
+pub fn index_path(sys: &Sys) -> PathBuf {
+    let channel = search_channel(sys);
+    sys.layout
+        .cache
+        .join("index")
+        .join(format!("{channel}.json"))
+}
+
+fn search(sys: &Sys, words: &[String]) -> Result<()> {
+    if words == ["--index-only"] {
+        return index(sys).map(drop);
+    }
+    if words.is_empty() {
+        bail!("search for what?");
+    }
+    let f = index(sys)?;
     let index: Vec<[String; 3]> = serde_json::from_slice(&fs::read(&f)?)?;
     let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
     let mut hits: Vec<(usize, &[String; 3])> = index

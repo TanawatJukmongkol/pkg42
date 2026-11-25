@@ -25,6 +25,7 @@ store under its recorded hash, and nothing has to be compiled again.
 ## Use
 
     pkg42 search ripgrep
+    pkg42 list                    # with sizes: everything it needs, and what only it needs
     pkg42 add ripgrep jq          pkg42 remove jq
     pkg42 run nixpkgs#cowsay -- hi
     pkg42 shell nixpkgs#gdb nixpkgs#valgrind
@@ -50,6 +51,9 @@ not need sgoinfre.
   `shellHook`, so a changed `flake.nix` has to be allowed again. `pkg42 reload`
   makes the shell again, `pkg42 deny` stops it, and `pkg42 develop` enters it
   without the hook.
+
+It also completes commands on Tab: package names for `add` (from the index that
+`search` downloads), installed ones for `remove`, generations for `rollback`.
 
 Your own changes survive: `PATH` is edited entry by entry, and variables you have
 changed by hand are left alone. Commands of a project run in the FHS view; plain
@@ -128,6 +132,14 @@ Nix's libraries first and the host's for the rest.
   it also runs outside and on other workstations.
 * To link against libraries from packages use the compiler from nixpkgs: they
   usually need a newer glibc than the host's.
+
+### The desktop
+
+Launchers (`.desktop` files) and icons of installed packages go to
+`~/.local/share/applications` and `~/.local/share/icons`, so that the desktop's
+menu shows them. Launchers start the programs through the shims; icons are links
+into the store. pkg42 keeps a list of what it wrote there and never replaces or
+removes a file of yours.
 
 ### OpenGL and Vulkan
 

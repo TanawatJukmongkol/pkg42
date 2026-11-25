@@ -107,8 +107,8 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
     Layer::open(&dest)
 }
 
-/// Host path of something in the store.
-fn host(l: &Layout, p: &str) -> io::Result<PathBuf> {
+/// Host path of something in the store, with links followed inside it.
+pub fn host(l: &Layout, p: &str) -> io::Result<PathBuf> {
     vfs::resolve(Path::new(p), true, |b| {
         let kept = l.store().join(b);
         Ok(match fs::symlink_metadata(&kept) {

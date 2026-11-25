@@ -24,12 +24,21 @@ fn owned_list(l: &Layout) -> PathBuf {
     l.state.join("desktop.json")
 }
 
-fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
-    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = rel.join(e.file_name());
-        match fs::metadata(e.path()) {
-            Ok(m) if m.is_dir() => walk(&e.path(), &p, out),
-            Ok(_) => out.push(p),
+/// Files below `dir`, a path in the store, as (relative path, host file). Links
+/// are followed inside the store: the host cannot follow links into /nix.
+fn walk(l: &Layout, dir: &str, rel: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
+    let Ok(d) = crate::fhs::host(l, dir) else {
+        return;
+    };
+    for e in fs::read_dir(d).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let virt = format!("{dir}/{name}");
+        let Ok(file) = crate::fhs::host(l, &virt) else {
+            continue;
+        };
+        match fs::metadata(&file) {
+            Ok(m) if m.is_dir() => walk(l, &virt, &rel.join(&name), out),
+            Ok(_) => out.push((rel.join(&name), file)),
             Err(_) => {}
         }
     }
@@ -101,29 +110,32 @@ pub fn rewrite(text: &str, shims: &Path, bins: &BTreeSet<String>, store: &Path) 
 pub fn install(l: &Layout, m: &Manifest, bins: &BTreeSet<String>) -> Result<()> {
     let mut want: BTreeMap<PathBuf, Item> = BTreeMap::new();
     for path in &m.paths {
-        let root = l.store().join(path.trim_start_matches("/nix/store/"));
         let mut apps = Vec::new();
-        walk(&root.join("share/applications"), Path::new(""), &mut apps);
-        apps.retain(|p| p.extension().is_some_and(|e| e == "desktop"));
+        walk(
+            l,
+            &format!("{path}/share/applications"),
+            Path::new(""),
+            &mut apps,
+        );
+        apps.retain(|(p, _)| p.extension().is_some_and(|e| e == "desktop"));
         if apps.is_empty() {
             // Icon themes on their own would be thousands of links.
             continue;
         }
-        for a in apps {
-            let Ok(text) = fs::read_to_string(root.join("share/applications").join(&a)) else {
+        for (a, file) in apps {
+            let Ok(text) = fs::read_to_string(&file) else {
                 continue;
             };
             let text = rewrite(&text, &l.shims(), bins, &l.store());
             let to = Path::new("applications").join(&a);
             want.entry(to).or_insert(Item::File(text));
         }
-        for (dir, to) in [("share/icons", "icons"), ("share/pixmaps", "icons")] {
+        for dir in ["share/icons", "share/pixmaps"] {
             let mut icons = Vec::new();
-            walk(&root.join(dir), Path::new(""), &mut icons);
-            for i in icons {
-                let target = root.join(dir).join(&i);
-                want.entry(Path::new(to).join(&i))
-                    .or_insert(Item::Link(target));
+            walk(l, &format!("{path}/{dir}"), Path::new(""), &mut icons);
+            for (i, file) in icons {
+                want.entry(Path::new("icons").join(&i))
+                    .or_insert(Item::Link(file));
             }
         }
     }
@@ -137,7 +149,10 @@ pub fn install(l: &Layout, m: &Manifest, bins: &BTreeSet<String>) -> Result<()> 
     write_atomic(&owned_list(l), &serde_json::to_vec(&all)?)?;
     let mut mine = BTreeSet::new();
     let mut changed = false;
-    for (rel, item) in &want {
+    // Icons first: a desktop that sees a launcher before its icon remembers it
+    // without one.
+    let (icons, apps): (Vec<_>, Vec<_>) = want.iter().partition(|(r, _)| r.starts_with("icons"));
+    for (rel, item) in icons.into_iter().chain(apps) {
         let at = l.data.join(rel);
         let current = match fs::symlink_metadata(&at) {
             Err(_) => None,
@@ -183,13 +198,13 @@ pub fn install(l: &Layout, m: &Manifest, bins: &BTreeSet<String>) -> Result<()> 
     }
     write_atomic(&owned_list(l), &serde_json::to_vec(&mine)?)?;
     if changed {
-        refresh(&l.data);
+        refresh(&l.data, &want);
     }
     Ok(())
 }
 
 /// Tells the desktop, if the host has the tools for it.
-fn refresh(data: &Path) {
+fn refresh(data: &Path, want: &BTreeMap<PathBuf, Item>) {
     let apps = data.join("applications");
     let _ = Command::new("update-desktop-database")
         .arg("-q")
@@ -197,8 +212,19 @@ fn refresh(data: &Path) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    // Bumping the directory's time makes desktops look again.
+    // GTK notices new icons when the directory of their theme changes.
+    let themes: BTreeSet<PathBuf> = want
+        .keys()
+        .filter_map(|r| {
+            let mut c = r.iter();
+            (c.next()? == "icons").then(|| Some(data.join("icons").join(c.next()?)))?
+        })
+        .collect();
+    for t in themes.iter().filter(|t| t.is_dir()) {
+        touch(t);
+    }
     touch(&data.join("icons"));
+    touch(&apps);
 }
 
 fn touch(p: &Path) {
@@ -245,7 +271,14 @@ mod tests {
         fs::create_dir_all(pkg.join("share/applications")).unwrap();
         fs::create_dir_all(pkg.join("share/icons/hicolor/16x16/apps")).unwrap();
         fs::write(pkg.join("share/applications/g.desktop"), GHOSTTY).unwrap();
-        fs::write(pkg.join("share/icons/hicolor/16x16/apps/g.png"), "png").unwrap();
+        fs::create_dir_all(l.store().join("def-unwrapped/lib")).unwrap();
+        fs::write(l.store().join("def-unwrapped/lib/g.png"), "png").unwrap();
+        // As wrappers do it: links into another store path.
+        std::os::unix::fs::symlink(
+            "/nix/store/def-unwrapped/lib/g.png",
+            pkg.join("share/icons/hicolor/16x16/apps/g.png"),
+        )
+        .unwrap();
         let user = l.data.join("applications/mine.desktop");
         fs::create_dir_all(user.parent().unwrap()).unwrap();
         fs::write(&user, "keep").unwrap();

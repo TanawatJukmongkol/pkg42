@@ -233,6 +233,34 @@ fn mkdir(p: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", p.display()))
 }
 
+/// The host's /run plus opengl-driver. Entries are bound one by one, because
+/// they have to stay writable.
+fn run_with(driver: &Path, host: &Path, to: &Path) -> Result<()> {
+    let flags = libc::MS_NOSUID | libc::MS_NODEV;
+    mount(Path::new("tmpfs"), to, "tmpfs", flags, b"mode=0755")?;
+    for e in fs::read_dir(host)? {
+        let e = e?;
+        let (kind, dest) = (e.file_type()?, to.join(e.file_name()));
+        if kind.is_symlink() {
+            symlink(fs::read_link(e.path())?, &dest)?;
+        } else {
+            if kind.is_dir() {
+                mkdir(&dest)?;
+            } else {
+                fs::File::create(&dest)?;
+            }
+            // Services come and go.
+            let _ = bind(&e.path(), &dest);
+        }
+    }
+    let dest = to.join("opengl-driver");
+    if !dest.exists() {
+        mkdir(&dest)?;
+        bind(driver, &dest)?;
+    }
+    Ok(())
+}
+
 /// Moves this process into the view.
 fn enter(layer: &Layer, nix: &Path, fakeroot: bool) -> Result<()> {
     // SAFETY: geteuid cannot fail.
@@ -241,7 +269,6 @@ fn enter(layer: &Layer, nix: &Path, fakeroot: bool) -> Result<()> {
     } else {
         unsafe { libc::geteuid() }
     })?;
-    let glibc = layer.glibc();
     let (old, new) = ("/oldroot", "/newroot");
     let slash = Path::new("/");
     mount(
@@ -297,11 +324,9 @@ fn enter(layer: &Layer, nix: &Path, fakeroot: bool) -> Result<()> {
     if layer_etc.is_dir() {
         overlay(&[host(Path::new(etc)), layer_etc], &at(etc))?;
     }
-    if let Some(g) = glibc {
-        let to = store.join("store").join(g).join("etc");
-        if to.is_dir() {
-            bind(&host(&layer.glibc_etc()), &to)?;
-        }
+    let driver = host(&layer.driver());
+    if driver.is_dir() {
+        run_with(&driver, &host(Path::new("/run")), &at("/run"))?;
     }
     read_only(newroot)?;
 

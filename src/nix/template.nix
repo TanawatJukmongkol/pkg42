@@ -39,5 +39,9 @@
         [ glibc stdenv.cc.cc zlib zstd bzip2 xz openssl curl libxml2 expat ]
         ++ [ attr acl util-linux libsodium libssh libffi ncurses ]
       );
+
+      # What programs find in /run/opengl-driver, if a package uses OpenGL or
+      # Vulkan. This is the default.
+      # drivers.${system} = [ pkgs.mesa ];
     };
 }

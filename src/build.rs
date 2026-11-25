@@ -396,7 +396,7 @@ fn execute(sys: &Sys, drv: &Derivation, args: &[OsString]) -> Result<()> {
         unsafe { libc::close(fd) };
     }
     let mut child = child.context("running bwrap")?;
-    let progress = (!sys.verbose).then(|| Progress::start(&drv.name().to_string()));
+    let progress = (!sys.verbose).then(|| Progress::start(drv.name().as_ref()));
     let mut tail: VecDeque<String> = VecDeque::new();
     let mut lines = BufReader::new(rd);
     let mut line = Vec::new();

@@ -47,11 +47,11 @@ chmod u+w "$(dirname "$f")" "$f"; cp "$W/good" "$W/bad"; printf x | dd of="$f" b
 ok "a damaged copy is not put into the store" sh -c "$P sync 2>&1 | tee $W/log; grep -q 'building pkg42' $W/log"
 
 echo "# upgrade"
-sed -i 's/^version = "0.2.0"/version = "0.2.99"/' Cargo.toml; sed -i '/^name = "pkg42"/{n;s/0.2.0/0.2.99/}' Cargo.lock
+sed -i '0,/^version = .*/s//version = "0.0.99"/' Cargo.toml; sed -i '/^name = "pkg42"/{n;s/".*"/"0.0.99"/}' Cargo.lock
 git commit -qam "test version"
 old=$("$P" --version)
 ok "make install" make install
-ok "new version" sh -c "$P --version | grep 0.2.99"
+ok "new version" sh -c "$P --version | grep 0.0.99"
 ok "one copy in home" sh -c "[ \$(ls -d $PKG42_STATE/self/*/ | wc -l) = 1 ]"
 ok "shims still work" "$PKG42_STATE/bin/hello"
 ok "rollback" "$P" rollback
@@ -59,7 +59,7 @@ ok "old version" sh -c "[ '$old' = \"\$($P --version)\" ]"
 "$P" sync >/dev/null 2>&1 & pid=$!; sleep .4; kill -9 $pid; wait $pid 2>/dev/null
 ok "survives a kill" "$P" sync
 ok "update" "$P" update pkg42
-ok "new version again" sh -c "$P --version | grep 0.2.99"
+ok "new version again" sh -c "$P --version | grep 0.0.99"
 ok "doctor" "$P" doctor
 
 echo; echo "$fails failure(s)"; exit $((fails > 0))

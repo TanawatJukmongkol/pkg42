@@ -24,31 +24,35 @@ pub struct Manifest {
     /// Libraries for programs that were not built by Nix.
     #[serde(default)]
     pub loader: Vec<String>,
+    /// Graphics drivers, if a package uses them.
+    #[serde(default)]
+    pub drivers: Vec<String>,
 }
 
 impl Manifest {
     /// Everything that must stay in the store.
     pub fn roots(&self) -> impl Iterator<Item = &String> {
-        self.paths.iter().chain(&self.loader)
+        self.paths.iter().chain(&self.loader).chain(&self.drivers)
     }
     pub fn of(packages: &[Package]) -> Self {
-        let paths = |loader: bool| {
+        let paths = |loader: bool, driver: bool| {
             let mut seen = BTreeSet::new();
             packages
                 .iter()
-                .filter(|p| p.loader == loader)
+                .filter(|p| (p.loader, p.driver) == (loader, driver))
                 .flat_map(Package::installed)
                 .filter(|p| seen.insert(p.clone()))
                 .collect()
         };
         Self {
-            paths: paths(false),
+            paths: paths(false, false),
             names: packages
                 .iter()
-                .filter(|p| !p.loader)
+                .filter(|p| !p.loader && !p.driver)
                 .map(|p| p.name.clone())
                 .collect(),
-            loader: paths(true),
+            loader: paths(true, false),
+            drivers: paths(false, true),
         }
     }
 }

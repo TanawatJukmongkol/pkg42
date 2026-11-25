@@ -92,6 +92,17 @@ ok "host programs use the host's glibc" v '/usr/bin/python3 -c "import platform;
 ok "Nix programs still use their own" v '! ldd /usr/local/bin/rg 2>/dev/null | grep " /lib/"'
 ok "ldd of it" v 'ldd ./new | grep "libc.so.6 => /nix/store"'
 
+ok "Nix programs do not see the host's libraries" v '! strings /nix/store/*-glibc-2*/lib/ld-linux-x86-64.so.2 | grep -x "/nix/store/.*/etc/ld.so.cache" | xargs ls'
+ok "Nix programs know the user" v "[ \"\$($PKG42 shell nixpkgs#coreutils -c id -un)\" = $(id -un) ]"
+
+echo "# graphics"
+ok "no drivers without need" v '! ls /run/opengl-driver'
+ok "add a program that uses OpenGL" "$PKG42" add mesa-demos
+ok "drivers" v 'ls /run/opengl-driver/lib/dri /run/opengl-driver/share/glvnd/egl_vendor.d'
+ok "EGL works" v 'eglinfo -B 2>&1 | tee egl | grep -i "opengl.*renderer"'
+ok "with Nix's Mesa only" v 'LD_DEBUG=files eglinfo -B 2>&1 | grep "calling init" >maps; ! grep " /lib/\| /usr/lib/" maps'
+ok "the rest of /run is there" v "[ \$(ls /run | wc -l) -ge $(ls /run | wc -l) ] && touch /run/user/$(id -u)/$ID && rm /run/user/$(id -u)/$ID"
+ok "host OpenGL programs use the host's" v '! type -P /usr/bin/glxinfo || /usr/bin/glxinfo -B | grep -i "opengl.*mesa"'
 echo "# robustness"
 ok "packages added in an open shell" v "! type cbonsai 2>/dev/null && $PKG42 add cbonsai && hash -r && cbonsai -h"
 "$PKG42" shell nixpkgs#sl -c sh -c "touch $W/up; sleep 6; ls /usr/local/bin/sl >$W/jq; ls -L /usr/local/share/man/man1/rg.1.gz /usr/local/bin/rg >>$W/jq" & job=$!

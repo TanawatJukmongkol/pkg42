@@ -11,8 +11,8 @@
 use core::arch::{asm, global_asm};
 use core::ffi::c_void;
 
-/// Line 1: the Nix loader. Other lines: what only
-/// Nix provides, as "soname" or "soname:VERSION".
+/// Line 1: the Nix loader. Line 2: a file it needs. Other lines: what only Nix
+/// provides, as "soname" or "soname:VERSION".
 const CONFIG: &[u8] = b"/usr/lib/pkg42/loader\0";
 const HOST: &[u8] = b"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\0";
 
@@ -400,19 +400,32 @@ unsafe extern "C" fn start(sp: *mut usize, own_entry: usize) -> usize {
         if let Some(conf) = map_file(CONFIG.as_ptr())
             && let Some(nl) = conf.iter().position(|c| *c == b'\n')
         {
-            let list = conf.get(nl + 1..).unwrap_or(&[]);
+            let rest = conf.get(nl + 1..).unwrap_or(&[]);
+            let end = rest.iter().position(|c| *c == b'\n').unwrap_or(0);
+            let (needed, list) = (
+                rest.get(..end).unwrap_or(&[]),
+                rest.get(end..).unwrap_or(&[]),
+            );
             nix = nl < path.len()
                 && match forced {
                     b'n' => true,
                     b'h' => false,
                     _ => wants_nix(phdr, phnum, list),
                 };
+            // The store may have been wiped.
+            nix = nix && end < path.len();
             if nix {
+                memcpy(path.as_mut_ptr().cast(), needed.as_ptr().cast(), end);
+                match open(path.as_ptr()) {
+                    Some(fd) => close(fd),
+                    None => nix = false,
+                }
+                memset(path.as_mut_ptr().cast(), 0, path.len());
                 memcpy(path.as_mut_ptr().cast(), conf.as_ptr().cast(), nl);
             }
             syscall(11, [conf.as_ptr() as usize, conf.len(), 0, 0, 0, 0]);
         }
-        // The host's loader also serves when the store is gone.
+        // The host's loader also serves if the other cannot be mapped.
         for p in [path.as_ptr(), HOST.as_ptr()] {
             if p == path.as_ptr() && !nix {
                 continue;

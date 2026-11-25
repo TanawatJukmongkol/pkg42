@@ -23,8 +23,11 @@ use std::path::{Path, PathBuf};
 /// The loader from `loader/ld.rs`.
 const LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ld.so"));
 /// Increase when the contents of layers change.
-const LAYOUT: u32 = 1;
+const LAYOUT: u32 = 2;
 const HOST_CACHE: &str = "/etc/ld.so.cache";
+/// Loader for programs that were not built by Nix and need Nix's libraries.
+const NIX_LD: &str = "/usr/lib/pkg42/ld-nix.so";
+const NIX_LD_CACHE: &str = "/usr/lib/pkg42/ld.so.cache";
 /// Programs read their translations from their own store path, and there are many.
 const SKIP: [&str; 1] = ["share/locale"];
 
@@ -48,12 +51,9 @@ impl Layer {
     pub fn etc(&self) -> PathBuf {
         self.0.join("etc")
     }
-    /// Replaces the etc directory of the Nix glibc whose name is in `glibc`.
-    pub fn glibc_etc(&self) -> PathBuf {
-        self.0.join("glibc-etc")
-    }
-    pub fn glibc(&self) -> Option<String> {
-        fs::read_to_string(self.0.join("glibc")).ok()
+    /// Appears as /run/opengl-driver.
+    pub fn driver(&self) -> PathBuf {
+        self.0.join("driver")
     }
 }
 
@@ -82,7 +82,7 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
     let key = Sha256::digest_display(format_args!(
         "{LAYOUT}|{:x}|{host:?}|{paths:?}|{:?}",
         Sha256::digest_bytes(LOADER),
-        m.loader
+        (&m.loader, &m.drivers)
     ));
     let dest = l.views().join(format!("{key:.32x}"));
     if dest.is_dir() {
@@ -94,6 +94,10 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
     links(l, &paths, &dir)?;
     if !m.loader.is_empty() {
         loader(l, &m.loader, &paths, &dir).context("preparing the loader")?;
+    }
+    if !m.drivers.is_empty() {
+        let tree = merge(l, &m.drivers, &|_| true, &str::is_empty)?;
+        gens::write_tree(&tree, &dir.join("driver"))?;
     }
     match fs::rename(&dir, &dest) {
         // Another process was faster.
@@ -117,10 +121,13 @@ fn ls(d: &Path) -> io::Result<Vec<String>> {
     Ok(v)
 }
 
-/// Links to everything in `paths`, in `dir`/usr and `dir`/etc. Directories the
-/// host has too are real ones, so that overlayfs merges them.
-fn links(l: &Layout, paths: &[String], dir: &Path) -> Result<()> {
-    const TOP: [&str; 7] = ["bin", "etc", "include", "lib", "libexec", "sbin", "share"];
+/// Union of store paths. `keep` chooses among their top-level entries.
+fn merge(
+    l: &Layout,
+    paths: &[String],
+    keep: &impl Fn(&str) -> bool,
+    real: &impl Fn(&str) -> bool,
+) -> Result<Tree> {
     let stat = |p: &str| -> Result<Kind> {
         Ok(match host(l, p).and_then(fs::metadata) {
             Ok(md) if md.is_dir() => Kind::Dir,
@@ -131,7 +138,7 @@ fn links(l: &Layout, paths: &[String], dir: &Path) -> Result<()> {
         // /nix/store/x has four components.
         let top = Path::new(p).components().count() == 4;
         let mut v = ls(&host(l, p)?)?;
-        v.retain(|n| !top || TOP.contains(&n.as_str()));
+        v.retain(|n| !top || keep(n));
         v.retain(|n| {
             !SKIP
                 .iter()
@@ -139,6 +146,19 @@ fn links(l: &Layout, paths: &[String], dir: &Path) -> Result<()> {
         });
         Ok(v)
     };
+    let roots: Vec<String> = paths
+        .iter()
+        .filter(|p| matches!(stat(p), Ok(Kind::Dir)))
+        .cloned()
+        .collect();
+    // `activate` has reported conflicts already.
+    profile::merge("", &roots, &stat, &list, &mut Vec::new(), real)
+}
+
+/// Links to everything in `paths`, in `dir`/usr and `dir`/etc. Directories the
+/// host has too are real ones, so that overlayfs merges them.
+fn links(l: &Layout, paths: &[String], dir: &Path) -> Result<()> {
+    const TOP: [&str; 7] = ["bin", "etc", "include", "lib", "libexec", "sbin", "share"];
     let real = |at: &str| {
         let is_dir = |p: String| fs::metadata(p).is_ok_and(|m| m.is_dir());
         at.is_empty()
@@ -148,13 +168,7 @@ fn links(l: &Layout, paths: &[String], dir: &Path) -> Result<()> {
                 None => is_dir(format!("/usr/{at}")) || is_dir(format!("/usr/local/{at}")),
             }
     };
-    let roots: Vec<String> = paths
-        .iter()
-        .filter(|p| matches!(stat(p), Ok(Kind::Dir)))
-        .cloned()
-        .collect();
-    // `activate` has reported conflicts already.
-    let tree = profile::merge("", &roots, &stat, &list, &mut Vec::new(), &real)?;
+    let tree = merge(l, paths, &|n| TOP.contains(&n), &real)?;
     let Tree::Dir(mut tree) = tree else {
         return Ok(());
     };
@@ -217,6 +231,25 @@ fn libraries<'a>(
     found
 }
 
+/// Nix's loader with another ld.so.cache. Programs built by Nix go on using the
+/// original, whose cache does not exist: libraries of the host must not get
+/// into them.
+fn private_loader(ld: &[u8], glibc: &str) -> Option<Vec<u8>> {
+    let old = format!("\0{glibc}/etc/ld.so.cache\0").into_bytes();
+    let mut new = format!("\0{NIX_LD_CACHE}").into_bytes();
+    if new.len() >= old.len() {
+        return None;
+    }
+    new.resize(old.len(), 0);
+    let mut hits = (0..ld.len()).filter(|i| ld[*i..].starts_with(&old));
+    let (at, None) = (hits.next()?, hits.next()) else {
+        return None;
+    };
+    let mut out = ld.to_vec();
+    out[at..at + old.len()].copy_from_slice(&new);
+    Some(out)
+}
+
 /// Installs the loader and what it needs to know.
 fn loader(l: &Layout, libs: &[String], paths: &[String], dir: &Path) -> Result<()> {
     const LD: &str = "ld-linux-x86-64.so.2";
@@ -229,7 +262,12 @@ fn loader(l: &Layout, libs: &[String], paths: &[String], dir: &Path) -> Result<(
     };
     let nix = libraries(l, libs.iter().chain(paths));
     let mut cache = ldcache::parse(&fs::read(HOST_CACHE).unwrap_or_default());
-    let mut only_nix = format!("{glibc}/lib/{LD}\n");
+    let Some(nix_ld) = private_loader(&fs::read(host(l, &format!("{glibc}/lib/{LD}"))?)?, glibc)
+    else {
+        eprintln!("warning: unexpected kind of glibc: not using it for other programs");
+        return Ok(());
+    };
+    let mut only_nix = format!("{NIX_LD}\n{glibc}/lib/libc.so.6\n");
     for (soname, (_, lib)) in &nix {
         match cache.get(soname).and_then(|p| read_library(Path::new(p))) {
             None => only_nix += &format!("{soname}\n"),
@@ -249,6 +287,11 @@ fn loader(l: &Layout, libs: &[String], paths: &[String], dir: &Path) -> Result<(
     fs::write(&ld, LOADER)?;
     fs::set_permissions(&ld, fs::Permissions::from_mode(0o755))?;
     fs::write(over.join("lib/pkg42/loader"), only_nix)?;
+    let private = over.join(NIX_LD.trim_start_matches("/usr/"));
+    fs::write(&private, nix_ld)?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o755))?;
+    let cache_file = over.join(NIX_LD_CACHE.trim_start_matches("/usr/"));
+    fs::write(cache_file, ldcache::render(&cache))?;
     // The linker script of the host's libc names the loader, and the host's
     // compiler must go on linking against the host's.
     const SCRIPT: &str = "lib/x86_64-linux-gnu/libc.so";
@@ -260,17 +303,6 @@ fn loader(l: &Layout, libs: &[String], paths: &[String], dir: &Path) -> Result<(
             s.replace(&format!("/lib64/{LD}"), &host_ld),
         )?;
     }
-
-    let etc = dir.join("glibc-etc");
-    fs::create_dir(&etc)?;
-    let old = host(l, &format!("{glibc}/etc"))?;
-    for n in ls(&old)? {
-        if n != "ld.so.cache" && old.join(&n).is_file() {
-            fs::write(etc.join(&n), fs::read(old.join(&n))?)?;
-        }
-    }
-    fs::write(etc.join("ld.so.cache"), ldcache::render(&cache))?;
-    fs::write(dir.join("glibc"), glibc.trim_start_matches("/nix/store/"))?;
     Ok(())
 }
 
@@ -293,4 +325,21 @@ pub fn sweep(l: &Layout) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loader_is_patched_in_place() {
+        let glibc = "/nix/store/00000000000000000000000000000000-glibc-2.42";
+        let old = format!("x\0{glibc}/etc/ld.so.cache\0y do not use {glibc}/etc/ld.so.cache\0");
+        let new = private_loader(old.as_bytes(), glibc).unwrap();
+        assert_eq!(new.len(), old.len());
+        assert!(new.starts_with(format!("x\0{NIX_LD_CACHE}\0").as_bytes()));
+        assert!(new.ends_with(&old.as_bytes()[old.len() - 30..]));
+        assert!(private_loader(b"nothing", glibc).is_none());
+        assert!(private_loader((old.clone() + &old).as_bytes(), glibc).is_none());
+    }
 }

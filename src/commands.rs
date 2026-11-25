@@ -236,22 +236,45 @@ fn evaluate(
 
 /// Realises what profiles need. With `only_check`, just reports whether it is all there.
 fn realise_packages(sys: &Sys, pkgs: &[Package], known: &Known, only_check: bool) -> Result<bool> {
-    let paths: Vec<StorePath> = pkgs
+    let paths = |driver: bool| -> Result<Vec<StorePath>> {
+        pkgs.iter()
+            .filter(|p| p.driver == driver)
+            .flat_map(Package::installed)
+            .map(|p| parse_abs(&p))
+            .collect()
+    };
+    for driver in [false, true] {
+        let paths = paths(driver)?;
+        if paths.is_empty() || (driver && !uses_graphics(sys, pkgs)?) {
+            continue;
+        }
+        if only_check {
+            for p in &paths {
+                if sys.store.info(p)?.is_none() {
+                    return Ok(false);
+                }
+            }
+        } else {
+            own::restore(sys, &paths)?;
+            realise::realise(sys, known, &paths)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Does anything in the closure load OpenGL or Vulkan drivers? They are too big
+/// to have otherwise.
+fn uses_graphics(sys: &Sys, pkgs: &[Package]) -> Result<bool> {
+    let roots = pkgs
         .iter()
+        .filter(|p| !p.driver)
         .flat_map(Package::installed)
         .map(|p| parse_abs(&p))
-        .collect::<Result<_>>()?;
-    if only_check {
-        for p in &paths {
-            if sys.store.info(p)?.is_none() {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-    own::restore(sys, &paths)?;
-    realise::realise(sys, known, &paths)?;
-    Ok(true)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(sys.store.closure(roots)?.iter().any(|p| {
+        let n = p.name().to_string();
+        n.starts_with("libglvnd-") || n.starts_with("vulkan-loader-")
+    }))
 }
 
 fn obtain(
@@ -277,7 +300,10 @@ fn config_ref(sys: &Sys) -> Result<FlakeRef> {
 
 fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
     let pkgs = obtain(sys, &config_ref(sys)?, up, None)?;
-    let m = Manifest::of(&pkgs);
+    let mut m = Manifest::of(&pkgs);
+    if !uses_graphics(sys, &pkgs)? {
+        m.drivers.clear();
+    }
     sys.store.lock()?;
     let n = gens::record(&sys.layout, &m)?;
     let bins = switch(sys, n, &m)?;

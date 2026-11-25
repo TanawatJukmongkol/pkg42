@@ -26,6 +26,9 @@ pub struct Package {
     /// From the flake's `loader` output, not `packages`.
     #[serde(default)]
     pub loader: bool,
+    /// From `drivers`: OpenGL and Vulkan for packages that use them.
+    #[serde(default)]
+    pub driver: bool,
 }
 
 impl Package {

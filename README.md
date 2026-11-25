@@ -8,11 +8,19 @@ Licensed under GPL-3.0-only (see `LICENSE`).
 
 ## Install
 
-    make              # private Rust toolchain in .toolchain, build in target
-    make install      # one 8 MB binary in ~/.local/bin
+    make install      # builds pkg42 with cargo, which then builds and installs itself
+    echo 'eval "$(~/.local/share/pkg42/bin/pkg42 env)"' >> ~/.zshrc
     pkg42 doctor
-    pkg42 init
-    echo 'eval "$(pkg42 env)"' >> ~/.zshrc
+
+pkg42 is a package of its own profile. `make install` mirrors the last commit to
+`~/.local/share/pkg42.git` in home, because goinfre stays on one workstation, and
+makes that flake the input `pkg42` of your profile. Run it again to upgrade to a
+newer commit; `pkg42 rollback` undoes it. If you publish the repository, put its
+URL into `flake.nix` and use `pkg42 update pkg42`.
+
+The binary is static, since it has to start before there is a `/nix`. A copy stays
+in home, so that it can repair a wiped store. The copy then goes back into the
+store under its recorded hash, and nothing has to be compiled again.
 
 ## Use
 
@@ -34,7 +42,8 @@ Your profile is the flake in `~/.config/pkg42`. Everything under
 | Location | Contents | If it disappears |
 |---|---|---|
 | `~/.config/pkg42` (home) | `flake.nix`, `flake.lock`, `packages.json` | this is the source of truth: keep it in git |
-| `~/.local/share/pkg42` (home) | generations (text), shims (links) | `pkg42 sync` |
+| `~/.local/share/pkg42` (home) | generations (text), shims (links), pkg42 itself | `make install` |
+| `~/.local/share/pkg42.git` (home) | mirror of this repository | `make install` |
 | `~/sgoinfre/pkg42` (NFS) | the store and profiles | `pkg42 sync` downloads it again |
 | `~/goinfre/.pkg42-cache` (local) | flake sources, build directories, logs, indexes, FHS layers | made again on demand |
 
@@ -95,6 +104,13 @@ Nix's libraries first and the host's for the rest.
 * To link against libraries from packages use the compiler from nixpkgs: they
   usually need a newer glibc than the host's.
 
+### OpenGL and Vulkan
+
+Programs built by Nix find Nix's Mesa in `/run/opengl-driver`, as on NixOS. It is
+downloaded only if an installed package uses OpenGL or Vulkan. Set
+`drivers.x86_64-linux` in your `flake.nix` for other drivers. Host programs use
+the host's. The host's libraries never get into programs built by Nix.
+
 Local builds do not use the view. They stay isolated, so that results match the
 binary cache.
 
@@ -125,8 +141,8 @@ derivations get network access. Builds run on goinfre; results go to the store.
   For unfree packages use `import nixpkgs { config.allowUnfree = true; }`.
 * `/usr`, `/usr/local` and, if packages add to it, `/etc` are read-only overlays.
   Host updates while a view is open may not show up in it.
-* Inside the view setuid programs (`sudo`, `ping`) do not work, and GPU
-  programs may need a GL wrapper.
+* Inside the view setuid programs (`sudo`, `ping`) do not work, and packages
+  that are only `run` use graphics drivers only if the profile has them.
 * `gc` cannot see programs running on other workstations, nor results of
   `run`, `shell` and `build`, which are not roots.
 * Evaluating nixpkgs takes 1-4 s and up to about 1 GB of memory; results are
@@ -137,6 +153,7 @@ derivations get network access. Builds run on goinfre; results go to the store.
     make test
     make lint
     scripts/fhs-test.sh      # the view and the loader; needs the network
+    scripts/self-test.sh     # installing, upgrading and repairing itself
     scripts/crash-test.sh    # SIGKILL at awkward moments; needs the network
 
 `vendor/snix-eval` is snix-eval with a small patch, see its `PKG42-CHANGES.md`.

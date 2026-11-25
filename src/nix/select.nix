@@ -49,16 +49,34 @@ in
   # Everything under packages.<system>, the profile, and loader.<system>, the
   # libraries for programs that were not built by Nix. drivers.<system> is what
   # appears in /run/opengl-driver, if anything uses OpenGL or Vulkan.
+  # env.<system> are variables for shells.
   all =
     flake: system:
     let
       ps = flake.outputs.packages.${system} or { };
       ls = flake.outputs.loader.${system} or [ ];
+      vars = flake.outputs.env.${system} or { };
       mesa = flake.inputs.nixpkgs.legacyPackages.${system}.mesa or null;
       ds = flake.outputs.drivers.${system} or (if mesa == null then [ ] else [ mesa ]);
       out = d: { install = [ (d.outputName or "out") ]; };
     in
     map (n: describe n ps.${n}) (builtins.attrNames ps)
     ++ map (d: describe "loader" d // out d // { loader = true; }) ls
-    ++ map (d: describe "drivers" d // out d // { driver = true; }) ds;
+    ++ map (d: describe "drivers" d // out d // { driver = true; }) ds
+    ++ (
+      if vars == { } then
+        [ ]
+      else
+        [
+          {
+            attr = "env";
+            name = "env";
+            drvPath = "";
+            outputs = { };
+            install = [ ];
+            main = "";
+            vars = builtins.mapAttrs (_: v: discard (toString v)) vars;
+          }
+        ]
+    );
 }

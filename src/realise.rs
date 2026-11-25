@@ -4,7 +4,7 @@ use crate::core::plan::{self, Step};
 use crate::eval::known::{Known, Source};
 use crate::fetch::{self, Scratch};
 use crate::nar;
-use crate::store::{Info, parse_abs, sri};
+use crate::store::{Half, Info, parse_abs, sri};
 use crate::substitute::{self, Remote};
 use crate::sys::{Sys, human, par_map};
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,11 +20,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const SANDBOX_SHELL: &str = "/nix/store/fvmj5qzl6a5zzh2zjn0lnm8iad0swk3q-busybox-1.37.0";
 
 type Plan = BTreeMap<StorePath, Step<Remote, StorePath>>;
+/// Paths that are to be kept.
+type Kept = BTreeSet<StorePath>;
 type Deps = BTreeMap<StorePath, BTreeSet<StorePath>>;
 
-fn classify(sys: &Sys, known: &Known, p: &StorePath) -> Result<Step<Remote, StorePath>> {
-    if sys.store.info(p)?.is_some() {
+fn classify(
+    sys: &Sys,
+    known: &Known,
+    p: &StorePath,
+    half: Half,
+) -> Result<Step<Remote, StorePath>> {
+    if sys.store.has(p, half)? {
         return Ok(Step::Present);
+    }
+    if sys.store.has(p, Half::Temp)? {
+        return Ok(Step::Keep);
     }
     // Local copies beat the network.
     if let Some(Source::Tree { .. } | Source::Flat { .. } | Source::Text { .. }) =
@@ -71,64 +81,92 @@ pub fn inputs(known: &Known, drv: &StorePath) -> Result<BTreeSet<StorePath>> {
     Ok(out)
 }
 
-fn make_plan(sys: &Sys, known: &Known, wanted: &[StorePath]) -> Result<(Plan, Deps)> {
+/// Build inputs are temporary; what a kept path refers to is kept.
+fn make_plan(
+    sys: &Sys,
+    known: &Known,
+    wanted: &[StorePath],
+    half: Half,
+) -> Result<(Plan, Deps, Kept)> {
     let shell = parse_abs(SANDBOX_SHELL)?;
-    let (mut plan, mut deps) = (Plan::new(), Deps::new());
-    let mut frontier: Vec<StorePath> = wanted.to_vec();
+    let (mut plan, mut deps, mut kept) = (Plan::new(), Deps::new(), Kept::new());
+    let mut frontier: Vec<(StorePath, Half)> = wanted.iter().map(|p| (p.clone(), half)).collect();
     while !frontier.is_empty() {
-        let steps = par_map(&frontier, 24, |p| classify(sys, known, p));
-        let mut next = BTreeSet::new();
-        for (p, step) in frontier.into_iter().zip(steps) {
+        let steps = par_map(&frontier, 24, |(p, h)| classify(sys, known, p, *h));
+        let mut next = BTreeMap::new();
+        for ((p, half), step) in frontier.into_iter().zip(steps) {
             let step = step?;
-            let d: BTreeSet<StorePath> = match &step {
-                Step::Present => BTreeSet::new(),
-                Step::Substitute(r) => r.references.iter().cloned().collect(),
+            let (d, for_them): (BTreeSet<StorePath>, Half) = match &step {
+                Step::Present => (BTreeSet::new(), half),
+                Step::Keep => (sys.store.info(&p)?.context("valid")?.refs()?, half),
+                Step::Substitute(r) => (r.references.iter().cloned().collect(), half),
                 Step::Materialise => match &known.sources[&p] {
-                    Source::Text { refs, .. } => refs.iter().cloned().collect(),
-                    _ => BTreeSet::new(),
+                    Source::Text { refs, .. } => (refs.iter().cloned().collect(), half),
+                    _ => (BTreeSet::new(), half),
                 },
                 Step::Build(drv) => {
                     let mut d = inputs(known, drv)?;
                     d.insert(shell.clone());
-                    d
+                    (d, Half::Temp)
                 }
             };
-            next.extend(d.iter().cloned());
+            for q in d.iter().filter(|q| **q != p) {
+                // Kept wins if both are asked for.
+                let h = next.entry(q.clone()).or_insert(for_them);
+                if for_them == Half::Kept {
+                    *h = Half::Kept;
+                }
+            }
+            if half == Half::Kept {
+                kept.insert(p.clone());
+            }
             plan.insert(p.clone(), step);
             deps.insert(p, d);
         }
-        frontier = next.into_iter().filter(|p| !plan.contains_key(p)).collect();
+        frontier = next
+            .into_iter()
+            .filter(|(p, h)| !plan.contains_key(p) || (*h == Half::Kept && !kept.contains(p)))
+            .collect();
     }
-    Ok((plan, deps))
+    Ok((plan, deps, kept))
 }
 
-pub fn realise(sys: &Sys, known: &Known, wanted: &[StorePath]) -> Result<()> {
+/// Makes `wanted` valid: in the kept half, with all they need, or anywhere.
+pub fn realise(sys: &Sys, known: &Known, wanted: &[StorePath], half: Half) -> Result<()> {
     let mut wanted = wanted.to_vec();
     wanted.sort();
     wanted.dedup();
-    let missing = par_map(&wanted, 16, |p| sys.store.info(p).map(|i| i.is_none()))
+    let present = par_map(&wanted, 16, |p| sys.store.has(p, half))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    if !missing.contains(&true) {
+    if !present.contains(&false) {
         return Ok(());
     }
     sys.store.lock()?;
-    let (plan, deps) = make_plan(sys, known, &wanted)?;
+    let (plan, deps, kept) = make_plan(sys, known, &wanted, half)?;
     let order = plan::topo(&deps).context("dependency cycle")?;
+    let half_of = |p: &StorePath| match kept.contains(p) {
+        true => Half::Kept,
+        false => Half::Temp,
+    };
     announce(&plan);
-    fetch_all(sys, known, &plan, &order)?;
+    fetch_all(sys, known, &plan, &kept, &order)?;
     for p in &order {
-        if let Step::Build(drv) = &plan[p]
-            && sys.store.info(p)?.is_none()
-        {
-            let d = known.drv(drv).expect("planned");
-            let inputs = inputs(known, drv)?;
-            build::run(sys, d, &inputs, &parse_abs(SANDBOX_SHELL)?)
-                .with_context(|| format!("building {}", d.name()))?;
+        if let Step::Build(drv) = &plan[p] {
+            if !sys.store.has(p, Half::Temp)? {
+                let d = known.drv(drv).expect("planned");
+                let inputs = inputs(known, drv)?;
+                build::run(sys, d, &inputs, &parse_abs(SANDBOX_SHELL)?)
+                    .with_context(|| format!("building {}", d.name()))?;
+            }
+            // Results are built on goinfre.
+            if kept.contains(p) {
+                sys.store.keep(p)?;
+            }
         }
-        if sys.store.info(p)?.is_none() {
+        if !sys.store.has(p, half_of(p))? {
             // Fetched, but waiting for a path that had to be built first.
-            fetch_all(sys, known, &plan, std::slice::from_ref(p))?;
+            fetch_all(sys, known, &plan, &kept, std::slice::from_ref(p))?;
         }
     }
     Ok(())
@@ -173,42 +211,58 @@ fn announce(plan: &Plan) {
 
 /// Fetches in parallel; registers each path once its references are valid, so
 /// an interrupted run keeps what it finished.
-fn fetch_all(sys: &Sys, known: &Known, plan: &Plan, order: &[StorePath]) -> Result<()> {
+fn fetch_all(
+    sys: &Sys,
+    known: &Known,
+    plan: &Plan,
+    kept: &Kept,
+    order: &[StorePath],
+) -> Result<()> {
     let work: Vec<&StorePath> = order
         .iter()
-        .filter(|p| matches!(plan[p], Step::Substitute(_) | Step::Materialise))
+        .filter(|p| {
+            matches!(
+                plan[p],
+                Step::Substitute(_) | Step::Materialise | Step::Keep
+            )
+        })
         .collect();
     let total = work.len();
     let done = AtomicUsize::new(0);
-    let ready: Mutex<Vec<Info>> = Mutex::default();
+    let ready: Mutex<Vec<(Info, Half)>> = Mutex::default();
     let results = par_map(&work, 8, |p| -> Result<()> {
-        if sys.store.info(p)?.is_some() {
+        let half = match kept.contains(p) {
+            true => Half::Kept,
+            false => Half::Temp,
+        };
+        if sys.store.has(p, half)? {
             return Ok(());
         }
         let info = match &plan[p] {
-            Step::Substitute(r) => substitute::install(sys, r)?,
-            _ => materialise(sys, p, &known.sources[p])?,
+            Step::Substitute(r) => substitute::install(sys, r, half)?,
+            Step::Keep => sys.store.copy_to_kept(p)?,
+            _ => materialise(sys, p, &known.sources[p], half)?,
         };
         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
         if sys.verbose || total > 1 {
             eprintln!("[{n}/{total}] {}", p.name());
         }
         let mut q = ready.lock().expect("not poisoned");
-        q.push(info);
+        q.push((info, half));
         while let Some(i) = next_ready(sys, &q)? {
-            let info = q.swap_remove(i);
-            sys.store.register(&info)?;
+            let (info, half) = q.swap_remove(i);
+            sys.store.register(&info, half)?;
         }
         Ok(())
     });
     results.into_iter().collect()
 }
 
-fn next_ready(sys: &Sys, q: &[Info]) -> Result<Option<usize>> {
-    for (i, info) in q.iter().enumerate() {
+fn next_ready(sys: &Sys, q: &[(Info, Half)]) -> Result<Option<usize>> {
+    for (i, (info, half)) in q.iter().enumerate() {
         let mut ok = true;
         for r in info.refs()? {
-            if r.to_string() != info.path && sys.store.info(&r)?.is_none() {
+            if r.to_string() != info.path && !sys.store.has(&r, *half)? {
                 ok = false;
                 break;
             }
@@ -220,9 +274,10 @@ fn next_ready(sys: &Sys, q: &[Info]) -> Result<Option<usize>> {
     Ok(None)
 }
 
-fn materialise(sys: &Sys, p: &StorePath, s: &Source) -> Result<Info> {
-    sys.store
-        .place(p, |tmp| match s {
+fn materialise(sys: &Sys, p: &StorePath, s: &Source, half: Half) -> Result<Info> {
+    let at = sys
+        .store
+        .place(p, half, |tmp| match s {
             Source::Tree { from, keep } => nar::copy_canonical(from, keep, tmp),
             Source::Flat { from } => put_file(tmp, &std::fs::read(from)?),
             Source::Text { data, .. } => put_file(tmp, data),
@@ -239,7 +294,7 @@ fn materialise(sys: &Sys, p: &StorePath, s: &Source) -> Result<Info> {
             }
         })
         .with_context(|| format!("adding {p}"))?;
-    let sum = nar::summarise(&sys.store.phys(p), &None, &BTreeSet::new())?;
+    let sum = nar::summarise(&at, &None, &BTreeSet::new())?;
     Ok(Info {
         path: p.to_string(),
         nar_hash: sri(&sum.hash),

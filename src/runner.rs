@@ -15,16 +15,20 @@ use std::process::Command;
 const ENTER: &str = "__enter";
 pub const PROBE: &str = "__probe";
 
-/// Runs `argv` in the view, from any thread. `extra` packages come first.
-pub fn reenter(argv: &[OsString], extra: &[String], fakeroot: bool) -> Result<()> {
-    let e = Command::new("/proc/self/exe")
-        .arg0("pkg42")
+/// Command that runs `argv` in the view. `extra` packages come first.
+pub fn command(argv: &[OsString], extra: &[String], fakeroot: bool) -> Command {
+    let mut c = Command::new("/proc/self/exe");
+    c.arg0("pkg42")
         .arg(ENTER)
         .arg(if fakeroot { "fakeroot" } else { "" })
         .arg(extra.join(":"))
-        .args(argv)
-        .exec();
-    Err(e).context("starting pkg42 again")
+        .args(argv);
+    c
+}
+
+/// Replaces this process by such a command, from any thread.
+pub fn reenter(argv: &[OsString], extra: &[String], fakeroot: bool) -> Result<()> {
+    Err(command(argv, extra, fakeroot).exec()).context("starting pkg42 again")
 }
 
 /// The other side of `reenter`: `None` if these are not its arguments.
@@ -44,9 +48,10 @@ pub fn entry(l: &Layout, args: &[OsString]) -> Option<Result<()>> {
     }
 }
 
-/// Is /nix/store already our store (we run inside `pkg42 shell` or a shim)?
+/// Is /nix already ours (we run inside `pkg42 shell` or a shim)? The store in it
+/// may be an overlay.
 fn inside(l: &Layout) -> bool {
-    match (fs::metadata("/nix/store"), fs::metadata(l.store())) {
+    match (fs::metadata("/nix"), fs::metadata(l.nix())) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
         _ => false,
     }
@@ -62,8 +67,20 @@ fn search_path(new: &[String], old: &str) -> String {
     v.join(":")
 }
 
+/// Both halves of the store.
+fn stores(l: &Layout) -> Result<Vec<PathBuf>> {
+    [l.temp(), l.store()]
+        .iter()
+        .map(|p| fs::canonicalize(p).with_context(|| format!("opening {}", p.display())))
+        .collect()
+}
+
+fn base(p: &str) -> &str {
+    p.trim_start_matches("/nix/store/")
+}
+
 /// Replaces this process, which must have a single thread.
-fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> Result<()> {
+pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> Result<()> {
     let Some((prog, rest)) = argv.split_first() else {
         bail!("nothing to run")
     };
@@ -77,14 +94,35 @@ fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> Resu
     if inside(l) {
         // The view is there already; only the extra packages are missing.
         first.extend(extra.iter().map(|p| format!("{p}/bin")));
-        if fakeroot {
-            unshare(0)?;
+        let hidden = extra.iter().any(|p| fs::symlink_metadata(p).is_err());
+        if fakeroot || hidden {
+            // SAFETY: geteuid cannot fail.
+            unshare(if fakeroot {
+                0
+            } else {
+                unsafe { libc::geteuid() }
+            })?;
+        }
+        if hidden {
+            let slash = Path::new("/");
+            mount(
+                Path::new("none"),
+                slash,
+                "",
+                libc::MS_SLAVE | libc::MS_REC,
+                b"",
+            )?;
+            overlay(&stores(l)?, Path::new("/nix/store"))?;
         }
     } else {
         let layer = fhs::layer(l, extra)?;
         let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
         let nix = fs::canonicalize(l.nix())?;
-        enter(&layer, &nix, fakeroot)?;
+        let temporary = extra
+            .iter()
+            .any(|p| fs::symlink_metadata(l.store().join(base(p))).is_err());
+        let stores = if temporary { stores(l)? } else { vec![] };
+        enter(&layer, &nix, &stores, fakeroot)?;
         if std::env::set_current_dir(&cwd).is_err() {
             std::env::set_current_dir("/")?;
         }
@@ -261,8 +299,8 @@ fn run_with(driver: &Path, host: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Moves this process into the view.
-fn enter(layer: &Layer, nix: &Path, fakeroot: bool) -> Result<()> {
+/// Moves this process into the view. With `stores`, /nix/store is their union.
+fn enter(layer: &Layer, nix: &Path, stores: &[PathBuf], fakeroot: bool) -> Result<()> {
     // SAFETY: geteuid cannot fail.
     unshare(if fakeroot {
         0
@@ -307,6 +345,10 @@ fn enter(layer: &Layer, nix: &Path, fakeroot: bool) -> Result<()> {
     mkdir(&store)?;
     mount(&host(nix), &store, "", libc::MS_BIND, b"")?;
     read_only(&store)?;
+    if !stores.is_empty() {
+        let dirs: Vec<PathBuf> = stores.iter().map(|p| host(p)).collect();
+        overlay(&dirs, &store.join("store"))?;
+    }
 
     let existing =
         |v: &[PathBuf]| -> Vec<PathBuf> { v.iter().filter(|p| p.is_dir()).cloned().collect() };

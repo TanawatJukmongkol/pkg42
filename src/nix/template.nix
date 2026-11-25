@@ -40,6 +40,9 @@
         ++ [ attr acl util-linux libsodium libssh libffi ncurses ]
       );
 
+      # Variables for your shells; `pkg42 env` keeps them up to date.
+      # env.${system} = { EDITOR = "nvim"; };
+
       # What programs find in /run/opengl-driver, if a package uses OpenGL or
       # Vulkan. This is the default.
       # drivers.${system} = [ pkgs.mesa ];

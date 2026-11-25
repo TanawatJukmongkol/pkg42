@@ -9,7 +9,7 @@ pub mod known;
 pub(crate) mod util;
 
 use crate::fetch::Tree;
-use crate::store::parse;
+use crate::store::{Half, parse};
 use crate::sys::Sys;
 use crate::vfs;
 use anyhow::{Result, anyhow, bail};
@@ -69,10 +69,10 @@ impl EvalState {
             if !known.sources.contains_key(&sp) && known.producer(&sp).is_none() {
                 return Err(vfs::outside(&Path::new(STORE).join(base)));
             }
-            crate::realise::realise(&self.sys, &known, std::slice::from_ref(&sp))
+            crate::realise::realise(&self.sys, &known, std::slice::from_ref(&sp), Half::Temp)
                 .map_err(|e| io::Error::other(format!("{e:#}")))?;
         }
-        let p = self.sys.store.phys(&sp);
+        let p = self.sys.store.phys(&sp).map_err(io::Error::other)?;
         self.roots.borrow_mut().insert(base.to_owned(), p.clone());
         Ok(p)
     }

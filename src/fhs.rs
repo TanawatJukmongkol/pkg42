@@ -109,8 +109,13 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
 
 /// Host path of something in the store.
 fn host(l: &Layout, p: &str) -> io::Result<PathBuf> {
-    let store = l.store();
-    vfs::resolve(Path::new(p), true, |b| Ok(store.join(b)))
+    vfs::resolve(Path::new(p), true, |b| {
+        let kept = l.store().join(b);
+        Ok(match fs::symlink_metadata(&kept) {
+            Ok(_) => kept,
+            Err(_) => l.temp().join(b),
+        })
+    })
 }
 
 fn ls(d: &Path) -> io::Result<Vec<String>> {
@@ -306,16 +311,23 @@ fn loader(l: &Layout, libs: &[String], paths: &[String], dir: &Path) -> Result<(
     Ok(())
 }
 
+/// Mount tables of all our processes.
+pub fn mounts() -> Vec<String> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| fs::read_to_string(e.path().join("mountinfo")).ok())
+        .collect()
+}
+
 /// Removes layers that neither the current generation nor a running program uses.
 pub fn sweep(l: &Layout) -> Result<()> {
     let Ok(dir) = fs::read_dir(l.views()) else {
         return Ok(());
     };
     let current = layer(l, &[])?.0;
-    let mounts: Vec<String> = fs::read_dir("/proc")?
-        .flatten()
-        .filter_map(|e| fs::read_to_string(e.path().join("mountinfo")).ok())
-        .collect();
+    let mounts = mounts();
     for e in dir {
         let name = e?.file_name().to_string_lossy().into_owned();
         // Scratch directories take care of themselves.

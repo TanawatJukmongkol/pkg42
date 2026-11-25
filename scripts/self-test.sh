@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 ID=pkg42-self-test-$$
 W=$(mktemp -d)
 export PKG42_CONFIG=$W/config PKG42_STATE=$W/state PKG42_MIRROR=$W/pkg42.git
+export PKG42_BIN=$W/bin
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
 P=$PKG42_STATE/bin/pkg42
 fails=0
@@ -21,6 +22,7 @@ export CARGO_TARGET_DIR=$HOME/goinfre/.pkg42-build/target
 echo "# install"
 ok "make install" make install
 ok "runs from home" "$P" --version
+ok "is linked" sh -c "[ \$(readlink $W/bin/pkg42) = $P ] && $W/bin/pkg42 --version"
 ok "is static" sh -c "file -L $P | grep -q static"
 ok "knows itself" sh -c "$P doctor | grep 'pkg42 itself: .*-pkg42-'"
 ok "needs nothing in the store" sh -c "grep -o '\"references\":\\[\\]' $PKG42_STATE/self/*.json"
@@ -33,6 +35,11 @@ ok "nothing to do again" sh -c "make install 2>&1 | tee $W/log"
 ok "... and nothing was built" quiet
 ok "FHS layer has no state" sh -c "! ls $PKG42_STATE/bin | grep -q '^\\.'"
 ok "home usage below 25 MiB" sh -c "[ \$(du -sm $W/config $W/state $W/pkg42.git | awk '{s+=\$1} END {print s}') -lt 25 ]"
+
+ok "the compiler is on goinfre" sh -c "ls $PKG42_CACHE/nix/store | grep rustc"
+ok "... and not on sgoinfre" sh -c "! ls $PKG42_ROOT/nix/store | grep -E 'rustc|cargo|crate-|vendor|busybox|-gcc-15.*[0-9]\$'"
+ok "sgoinfre below 500 MiB" sh -c "[ \$(du -sm $PKG42_ROOT | cut -f1) -lt 500 ]"
+ok "gc empties goinfre" sh -c "$P gc && ! ls $PKG42_CACHE/nix/store 2>/dev/null | grep . && $PKG42_STATE/bin/hello"
 
 echo "# wipes"
 wipe "$PKG42_ROOT"

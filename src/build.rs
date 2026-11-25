@@ -5,7 +5,7 @@ use crate::http::decompress;
 use crate::nar;
 use crate::progress::Progress;
 use crate::realise;
-use crate::store::{Info, mkdirs, sri};
+use crate::store::{Half, Info, mkdirs, sri};
 use crate::sys::Sys;
 use anyhow::{Context, Result, anyhow, bail};
 use bstr::ByteSlice;
@@ -131,7 +131,8 @@ pub fn setup(
     Ok(Setup { env, files, argv })
 }
 
-/// Builds `drv`; its input paths must be valid. Registers every output.
+/// Builds `drv`; its input paths must be valid. Registers every output, in the
+/// temporary half of the store.
 pub fn run(
     sys: &Sys,
     drv: &Derivation,
@@ -171,7 +172,7 @@ pub fn run(
 
     let mut binds = Vec::new();
     for p in closure.iter() {
-        let host = sys.store.phys(p);
+        let host = sys.store.phys(p)?;
         let md = fs::symlink_metadata(&host)?;
         if md.is_symlink() {
             std::os::unix::fs::symlink(fs::read_link(&host)?, store.join(p.to_string()))?;
@@ -180,7 +181,7 @@ pub fn run(
         }
     }
     // Follows the busybox `sh` link, since bwrap binds files.
-    let shell = fs::canonicalize(sys.store.phys(shell).join("bin/busybox"))?;
+    let shell = fs::canonicalize(sys.store.phys(shell)?.join("bin/busybox"))?;
     let net_files: Vec<PathBuf> = ["/etc/resolv.conf", "/etc/hosts", "/etc/services"]
         .iter()
         .map(PathBuf::from)
@@ -225,7 +226,7 @@ pub fn run(
             );
         }
         sys.store
-            .place(p, |tmp| nar::copy_canonical(&built, &None, tmp))?;
+            .place(p, Half::Temp, |tmp| nar::copy_canonical(&built, &None, tmp))?;
         infos.push(Info {
             path: p.to_string(),
             nar_hash: sri(&sum.hash),
@@ -255,8 +256,10 @@ fn register_group(sys: &Sys, infos: Vec<Info>) -> Result<()> {
         .collect();
     let order = crate::core::plan::topo(&deps).context("outputs refer to each other in a cycle")?;
     for p in order {
-        sys.store
-            .register(infos.iter().find(|i| i.path == p).expect("same set"))?;
+        sys.store.register(
+            infos.iter().find(|i| i.path == p).expect("same set"),
+            Half::Temp,
+        )?;
     }
     Ok(())
 }
@@ -497,7 +500,7 @@ fn builtin_fetchurl(sys: &Sys, drv: &Derivation) -> Result<()> {
     };
     let url = var("url");
     let (exec, unpack) = (var("executable") == "1", var("unpack") == "1");
-    sys.store.place(out, |tmp| {
+    let at = sys.store.place(out, Half::Temp, |tmp| {
         if unpack {
             eprintln!("fetching {url}");
             let kind = url.rsplit('.').next().unwrap_or_default();
@@ -509,13 +512,16 @@ fn builtin_fetchurl(sys: &Sys, drv: &Derivation) -> Result<()> {
         }
         check_fixed(tmp, h)
     })?;
-    let sum = nar::summarise(&sys.store.phys(out), &None, &BTreeSet::new())?;
-    sys.store.register(&Info {
-        path: out.to_string(),
-        nar_hash: sri(&sum.hash),
-        nar_size: sum.size,
-        references: vec![],
-        deriver: Some(drv.drv_path().to_string()),
-        signatures: vec![],
-    })
+    let sum = nar::summarise(&at, &None, &BTreeSet::new())?;
+    sys.store.register(
+        &Info {
+            path: out.to_string(),
+            nar_hash: sri(&sum.hash),
+            nar_size: sum.size,
+            references: vec![],
+            deriver: Some(drv.drv_path().to_string()),
+            signatures: vec![],
+        },
+        Half::Temp,
+    )
 }

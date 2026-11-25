@@ -1,6 +1,6 @@
 [package]
 name = "pkg42"
-version = "0.3.1"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Rootless, flake-based package manager on the snix Nix evaluator, built for 42 workstations"

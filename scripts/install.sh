@@ -32,3 +32,12 @@ else
     echo "and, in packages:  inherit (inputs.pkg42.packages.\${system}) pkg42;" >&2
     exit 1
 fi
+
+# So that `pkg42` works before the shell hook has run. Replaces only what is ours.
+bin=${PKG42_BIN:-$HOME/.local/bin}/pkg42
+if [ -L "$bin" ] || [ ! -e "$bin" ] || "$bin" --version 2>/dev/null | grep -q '^pkg42 '; then
+    mkdir -p "$(dirname "$bin")"
+    ln -sfn "$state/bin/pkg42" "$bin"
+else
+    echo "note: $bin is something else; not touching it" >&2
+fi

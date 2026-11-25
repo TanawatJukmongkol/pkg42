@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step<S, B> {
     Present,
+    /// Copy from the temporary half of the store.
+    Keep,
     Materialise,
     Substitute(S),
     Build(B),

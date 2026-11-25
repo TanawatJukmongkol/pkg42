@@ -1,7 +1,7 @@
 //! Binary cache client. Nothing unsigned or with a wrong hash gets in.
 use crate::http::decompress;
 use crate::nar::{self, Hashing};
-use crate::store::{Info, sri};
+use crate::store::{Half, Info, sri};
 use crate::sys::Sys;
 use anyhow::{Context, Result, bail};
 use nix_compat::narinfo::{NarInfo, VerifyingKey};
@@ -55,11 +55,11 @@ pub fn query(sys: &Sys, p: &StorePath) -> Result<Option<Remote>> {
 }
 
 /// Downloads, verifies and places a path; the caller registers it.
-pub fn install(sys: &Sys, r: &Remote) -> Result<Info> {
+pub fn install(sys: &Sys, r: &Remote, half: Half) -> Result<Info> {
     let mut tries = 0;
     loop {
-        match sys.store.place(&r.path, |tmp| download(sys, r, tmp)) {
-            Ok(()) => break,
+        match sys.store.place(&r.path, half, |tmp| download(sys, r, tmp)) {
+            Ok(_) => break,
             Err(_) if tries < 2 => tries += 1,
             Err(e) => return Err(e).with_context(|| format!("downloading {}", r.path)),
         }

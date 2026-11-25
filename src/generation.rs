@@ -7,7 +7,7 @@ use crate::store::{mkdirs, write_atomic};
 use crate::vfs;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
@@ -27,6 +27,9 @@ pub struct Manifest {
     /// Graphics drivers, if a package uses them.
     #[serde(default)]
     pub drivers: Vec<String>,
+    /// Variables for shells.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 impl Manifest {
@@ -48,11 +51,16 @@ impl Manifest {
             paths: paths(false, false),
             names: packages
                 .iter()
-                .filter(|p| !p.loader && !p.driver)
+                .filter(|p| !p.loader && !p.driver && p.vars.is_none())
                 .map(|p| p.name.clone())
                 .collect(),
             loader: paths(true, false),
             drivers: paths(false, true),
+            env: packages
+                .iter()
+                .filter_map(|p| p.vars.clone())
+                .flatten()
+                .collect(),
         }
     }
 }

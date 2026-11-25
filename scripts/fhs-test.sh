@@ -103,8 +103,29 @@ ok "EGL works" v 'eglinfo -B 2>&1 | tee egl | grep -i "opengl.*renderer"'
 ok "with Nix's Mesa only" v 'LD_DEBUG=files eglinfo -B 2>&1 | grep "calling init" >maps; ! grep " /lib/\| /usr/lib/" maps'
 ok "the rest of /run is there" v "[ \$(ls /run | wc -l) -ge $(ls /run | wc -l) ] && touch /run/user/$(id -u)/$ID && rm /run/user/$(id -u)/$ID"
 ok "host OpenGL programs use the host's" v '! type -P /usr/bin/glxinfo || /usr/bin/glxinfo -B | grep -i "opengl.*mesa"'
+echo "# two halves of the store"
+T=$PKG42_CACHE/nix/store; K=$PKG42_ROOT/nix/store
+before=$(ls "$K" | wc -l)
+ok "shell fetches to goinfre" "$PKG42" shell nixpkgs#tree -c sh -c 'tree --version && ls -d /nix/store/*-tree-*'
+ok "nothing new on sgoinfre" sh -c "[ \$(ls $K | wc -l) = $before ] && ls -d $T/*-tree-*"
+ok "run inside a view" v "$PKG42 run nixpkgs#tree -- --version"
+ok "shell inside a view" v "$PKG42 shell nixpkgs#tree -c tree --version && $PKG42 shell --fakeroot nixpkgs#tree -c tree --version"
+ok "shell inside such a shell" "$PKG42" shell nixpkgs#tree -c "$PKG42" shell nixpkgs#lolcat -c sh -c 'tree --version && lolcat --version'
+ok "add in such a shell" "$PKG42" shell nixpkgs#tree -c sh -c "$PKG42 add cbonsai && cbonsai -h"
+ok "installing copies from goinfre" sh -c "$PKG42 add tree && ls -d $K/*-tree-* && $PKG42_STATE/bin/tree --version"
+ok "no build inputs on sgoinfre" sh -c "! ls $K | grep -E -- '-(gcc-wrapper|gcc-[0-9.]+\$|binutils|busybox|patchelf|stdenv)'"
+kept_complete() {
+    local i r
+    for i in "$PKG42_ROOT"/nix/var/pkg42/info/*.json; do
+        for r in $(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["references"])' "$i"); do
+            [ -e "$K/$r" ] || { echo "$i needs $r"; return 1; }
+        done
+    done
+}
+ok "sgoinfre is complete by itself" kept_complete
+
 echo "# robustness"
-ok "packages added in an open shell" v "! type cbonsai 2>/dev/null && $PKG42 add cbonsai && hash -r && cbonsai -h"
+ok "packages added in an open shell" v "! type pipes-rs 2>/dev/null && $PKG42 add pipes-rs && hash -r && pipes-rs --version"
 "$PKG42" shell nixpkgs#sl -c sh -c "touch $W/up; sleep 6; ls /usr/local/bin/sl >$W/jq; ls -L /usr/local/share/man/man1/rg.1.gz /usr/local/bin/rg >>$W/jq" & job=$!
 until [ -e "$W/up" ]; do sleep .1; done
 n=$(ls "$PKG42_CACHE/fhs" | wc -l)

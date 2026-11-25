@@ -33,6 +33,13 @@ impl Layout {
     pub fn store(&self) -> PathBuf {
         self.nix().join("store")
     }
+    /// Store of what is not kept, such as compilers for a build.
+    pub fn temp(&self) -> PathBuf {
+        self.cache.join("nix/store")
+    }
+    pub fn temp_info(&self) -> PathBuf {
+        self.cache.join("nix/var/pkg42/info")
+    }
     pub fn var(&self) -> PathBuf {
         self.nix().join("var/pkg42")
     }

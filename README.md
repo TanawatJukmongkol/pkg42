@@ -9,7 +9,7 @@ Licensed under GPL-3.0-only (see `LICENSE`).
 ## Install
 
     make install      # builds pkg42 with cargo, which then builds and installs itself
-    echo 'eval "$(~/.local/share/pkg42/bin/pkg42 env)"' >> ~/.zshrc
+    echo 'eval "$(~/.local/share/pkg42/bin/pkg42 env)"' >> ~/.zshrc   # shell hook
     pkg42 doctor
 
 pkg42 is a package of its own profile. `make install` mirrors the last commit to
@@ -37,6 +37,25 @@ Your profile is the flake in `~/.config/pkg42`. Everything under
 `packages.x86_64-linux` is installed. `add` and `remove` only edit
 `packages.json`; put your own derivations in `flake.nix`.
 
+## The shell's environment
+
+`pkg42 env` prints a hook for zsh, bash or fish that works like direnv's: before
+every prompt it applies what has changed. It takes about a millisecond and does
+not need sgoinfre.
+
+* Installed commands appear in open shells, and removed ones go.
+* `env.x86_64-linux = { EDITOR = "nvim"; }` in your `flake.nix` sets variables.
+* In a project with a `devShell` in its `flake.nix`, `pkg42 allow` loads that shell
+  in this directory and below, and leaving undoes it. This runs the project's
+  `shellHook`, so a changed `flake.nix` has to be allowed again. `pkg42 reload`
+  makes the shell again, `pkg42 deny` stops it, and `pkg42 develop` enters it
+  without the hook.
+
+Your own changes survive: `PATH` is edited entry by entry, and variables you have
+changed by hand are left alone. Commands of a project run in the FHS view; plain
+tools such as `ls` stay the host's. Other programs run outside it and do not see
+`/nix`, so variables with paths in there are for the project's commands only.
+
 ## Where things live
 
 | Location | Contents | If it disappears |
@@ -44,8 +63,14 @@ Your profile is the flake in `~/.config/pkg42`. Everything under
 | `~/.config/pkg42` (home) | `flake.nix`, `flake.lock`, `packages.json` | this is the source of truth: keep it in git |
 | `~/.local/share/pkg42` (home) | generations (text), shims (links), pkg42 itself | `make install` |
 | `~/.local/share/pkg42.git` (home) | mirror of this repository | `make install` |
-| `~/sgoinfre/pkg42` (NFS) | the store and profiles | `pkg42 sync` downloads it again |
-| `~/goinfre/.pkg42-cache` (local) | flake sources, build directories, logs, indexes, FHS layers | made again on demand |
+| `~/sgoinfre/pkg42` (NFS) | profiles and what they need to run | `pkg42 sync` downloads it again |
+| `~/goinfre/.pkg42-cache` (local) | temporary store, flake sources, build directories, logs, indexes, FHS layers | made again on demand |
+
+Compilers and other build inputs, and what `run`, `shell` and `build` use, go to
+the temporary store on goinfre. Results are built there too; `sync` copies those
+of the profile to sgoinfre, with the libraries they need. The store on sgoinfre is
+complete without the temporary one, which other workstations do not see. `gc`
+empties the temporary store unless it is in use.
 
 Override with `PKG42_CONFIG`, `PKG42_STATE`, `PKG42_ROOT`, `PKG42_CACHE`.
 
@@ -135,7 +160,7 @@ derivations get network access. Builds run on goinfre; results go to the store.
 ## Limits
 
 * x86_64-linux only. No content-addressed derivations, `builtins.getFlake`,
-  relative `path:` inputs, zip inputs, `nix develop`, or output checks such as
+  relative `path:` inputs, zip inputs, or output checks such as
   `allowedReferences`.
 * Evaluation is pure: no environment, no `currentSystem`, no unlocked fetches.
   For unfree packages use `import nixpkgs { config.allowUnfree = true; }`.
@@ -153,6 +178,7 @@ derivations get network access. Builds run on goinfre; results go to the store.
     make test
     make lint
     scripts/fhs-test.sh      # the view and the loader; needs the network
+    scripts/env-test.sh      # shell hook and project environments
     scripts/self-test.sh     # installing, upgrading and repairing itself
     scripts/crash-test.sh    # SIGKILL at awkward moments; needs the network
 

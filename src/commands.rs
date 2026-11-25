@@ -3,6 +3,7 @@ use crate::core::flakeref::{FlakeRef, Kind, split_installable};
 use crate::core::lock::{Lock, Update};
 use crate::core::plan;
 use crate::core::profile as pure;
+use crate::devenv;
 use crate::eval::Evaluator;
 use crate::eval::known::Known;
 use crate::fhs;
@@ -11,9 +12,9 @@ use crate::generation::{self as gens, Manifest};
 use crate::http::decompress;
 use crate::layout::Layout;
 use crate::own;
-use crate::realise::{self, SANDBOX_SHELL};
+use crate::realise;
 use crate::runner;
-use crate::store::{mkdirs, parse, parse_abs, write_atomic};
+use crate::store::{Half, mkdirs, parse, parse_abs, write_atomic};
 use crate::sys::{Sys, human};
 use anyhow::{Context, Result, anyhow, bail};
 use nix_compat::nixhash::Sha256;
@@ -44,13 +45,18 @@ pkg42 - rootless flake package manager for 42 workstations
   generations              list generations
   rollback [N]             go back to the previous (or given) generation
   gc [--keep N] [--cache]  delete unused store paths (and local caches)
-  env                      shell code that puts shims in PATH
+  env [SHELL]              code for ~/.zshrc, ~/.bashrc or config.fish: keeps the
+                           environment up to date, also in projects (like direnv)
+  allow, deny [DIR]        trust a project's flake.nix and load its devShell there
+  reload                   make the devShell of this project again
+  develop [-c CMD...]      devShell of this project, without the above
   doctor                   check this workstation
 
 REF is a flake reference: `.`, `nixpkgs`, `github:owner/repo/branch`, ...
 Options: -L show build logs, --fakeroot run as uid 0 (run and shell).
 Files: ~/.config/pkg42 (config), ~/.local/share/pkg42 (generations, shims),
-~/sgoinfre/pkg42 (store), ~/goinfre/.pkg42-cache (caches); override them with
+~/sgoinfre/pkg42 (store), ~/goinfre/.pkg42-cache (caches, build inputs and what
+run, shell and build fetch); override them with
 PKG42_CONFIG, PKG42_STATE, PKG42_ROOT and PKG42_CACHE.
 ";
 
@@ -66,7 +72,7 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
     let cmd = args.remove(0);
     // `run` and `shell` pass trailing words through: only look at leading options there.
     let own = match cmd.as_str() {
-        "run" | "shell" => args
+        "run" | "shell" | "develop" => args
             .iter()
             .take_while(|a| a.starts_with('-') && *a != "-c")
             .count(),
@@ -103,10 +109,12 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
         "generations" => generations(&sys),
         "rollback" => rollback(&sys, args.first()),
         "gc" => gc(&sys, &args),
-        "env" => {
-            println!("export PATH=\"{}:$PATH\"", sys.layout.shims().display());
-            Ok(())
-        }
+        "env" => devenv::hook(&sys.layout, args.first()),
+        "export" => devenv::export(&sys, args.first().map_or("", String::as_str)),
+        "allow" => devenv::allow(&sys.layout, args.first(), true),
+        "deny" => devenv::allow(&sys.layout, args.first(), false),
+        "reload" => devenv::reload(&sys.layout),
+        "develop" => develop(&sys, &args),
         "doctor" => doctor(&sys),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
@@ -209,6 +217,7 @@ fn evaluate(
     r: &FlakeRef,
     up: &Update,
     attr: Option<&[String]>,
+    half: Half,
 ) -> Result<(Vec<Package>, Evaluator)> {
     let eval = Evaluator::new(sys.clone());
     let f = flake::open(sys, &eval, r, up)?;
@@ -224,7 +233,7 @@ fn evaluate(
     let file = sys.layout.cache.join("eval").join(format!("{key:x}.json"));
     if let Ok(s) = fs::read(&file)
         && let Ok(pkgs) = serde_json::from_slice::<Vec<Package>>(&s)
-        && realise_packages(sys, &pkgs, &Known::default(), true)?
+        && realise_packages(sys, &pkgs, &Known::default(), half, true)?
     {
         return Ok((pkgs, eval));
     }
@@ -236,7 +245,13 @@ fn evaluate(
 }
 
 /// Realises what profiles need. With `only_check`, just reports whether it is all there.
-fn realise_packages(sys: &Sys, pkgs: &[Package], known: &Known, only_check: bool) -> Result<bool> {
+fn realise_packages(
+    sys: &Sys,
+    pkgs: &[Package],
+    known: &Known,
+    half: Half,
+    only_check: bool,
+) -> Result<bool> {
     let paths = |driver: bool| -> Result<Vec<StorePath>> {
         pkgs.iter()
             .filter(|p| p.driver == driver)
@@ -251,13 +266,15 @@ fn realise_packages(sys: &Sys, pkgs: &[Package], known: &Known, only_check: bool
         }
         if only_check {
             for p in &paths {
-                if sys.store.info(p)?.is_none() {
+                if !sys.store.has(p, half)? {
                     return Ok(false);
                 }
             }
         } else {
-            own::restore(sys, &paths)?;
-            realise::realise(sys, known, &paths)?;
+            if half == Half::Kept {
+                own::restore(sys, &paths)?;
+            }
+            realise::realise(sys, known, &paths, half)?;
         }
     }
     Ok(true)
@@ -284,8 +301,13 @@ fn obtain(
     up: &Update,
     attr: Option<&[String]>,
 ) -> Result<Vec<Package>> {
-    let (pkgs, eval) = evaluate(sys, r, up, attr)?;
-    realise_packages(sys, &pkgs, &eval.state.known.borrow(), false)?;
+    // The profile is kept, single packages are not.
+    let half = match attr {
+        None => Half::Kept,
+        Some(_) => Half::Temp,
+    };
+    let (pkgs, eval) = evaluate(sys, r, up, attr, half)?;
+    realise_packages(sys, &pkgs, &eval.state.known.borrow(), half, false)?;
     Ok(pkgs)
 }
 
@@ -306,27 +328,26 @@ fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
         m.drivers.clear();
     }
     sys.store.lock()?;
-    let n = gens::record(&sys.layout, &m)?;
     let before = own::installed(&sys.layout);
-    let bins = switch(sys, n, &m)?;
+    own::adopt(sys, &m)?;
     if own::installed(&sys.layout) != before {
-        // This was decided by the old pkg42; the new one may want something else.
-        return resync(sys);
+        // The new pkg42 may want something else. Nothing is recorded yet, so that
+        // an upgrade is one generation.
+        resync(sys)?;
     }
+    let n = gens::record(&sys.layout, &m)?;
+    let bins = switch(sys, n, &m)?;
     println!(
         "generation {n}: {} packages, {bins} commands",
         m.names.len()
     );
-    let shims = sys.layout.shims();
-    let on_path =
-        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == shims));
-    if !on_path {
-        let own = shims.join("pkg42");
+    if std::env::var_os(devenv::STATE).is_none() {
+        let own = sys.layout.shims().join("pkg42");
         let me = match own.exists() {
             true => own.display().to_string(),
             false => "pkg42".into(),
         };
-        println!("add this to ~/.zshrc:  eval \"$({me} env)\"");
+        println!("put this in ~/.zshrc, or open a new shell if it is:  eval \"$({me} env)\"");
     }
     Ok(())
 }
@@ -404,13 +425,7 @@ fn build(sys: &Rc<Sys>, refs: &[String]) -> Result<()> {
     let here = [".".to_owned()];
     for s in if refs.is_empty() { &here[..] } else { refs } {
         for p in get(sys, s)?.installed() {
-            println!(
-                "{}",
-                sys.layout
-                    .store()
-                    .join(p.trim_start_matches("/nix/store/"))
-                    .display()
-            );
+            println!("{}", sys.store.phys(&parse_abs(&p)?)?.display());
         }
     }
     Ok(())
@@ -449,6 +464,15 @@ fn shell(sys: &Rc<Sys>, args: &[String], fakeroot: bool) -> Result<()> {
     runner::reenter(&argv, &path, fakeroot)
 }
 
+fn develop(sys: &Rc<Sys>, args: &[String]) -> Result<()> {
+    let argv: Vec<OsString> = match args.split_first() {
+        Some((c, rest)) if c == "-c" && !rest.is_empty() => rest.iter().map(Into::into).collect(),
+        Some((a, _)) => bail!("unexpected '{a}'"),
+        None => vec![std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())],
+    };
+    devenv::develop(sys, &argv)
+}
+
 fn generations(sys: &Sys) -> Result<()> {
     let cur = gens::current(&sys.layout);
     for n in gens::list(&sys.layout)? {
@@ -478,13 +502,19 @@ fn rollback(sys: &Rc<Sys>, to: Option<&String>) -> Result<()> {
     let paths: Vec<StorePath> = m.roots().map(|p| parse_abs(p)).collect::<Result<_>>()?;
     own::restore(sys, &paths)?;
     // Usually everything is in the store or the cache; locally built paths may need evaluation.
-    if realise::realise(sys, &Known::default(), &paths).is_err() {
+    if realise::realise(sys, &Known::default(), &paths, Half::Kept).is_err() {
         obtain(sys, &config_ref(sys)?, &Update::Nothing, None)?;
     }
     sys.store.lock()?;
     let bins = switch(sys, n, &m)?;
     println!("generation {n}: {bins} commands");
     Ok(())
+}
+
+/// How the temporary store shows up in mount tables.
+fn temp_name(l: &Layout) -> String {
+    let p = l.temp();
+    fs::canonicalize(&p).unwrap_or(p).display().to_string()
 }
 
 fn gc(sys: &Sys, args: &[String]) -> Result<()> {
@@ -505,22 +535,22 @@ fn gc(sys: &Sys, args: &[String]) -> Result<()> {
         gens::remove(l, n)?;
         println!("removed generation {n}");
     }
-    let mut roots = BTreeSet::from([parse_abs(SANDBOX_SHELL)?]);
+    let mut roots = BTreeSet::new();
     for n in gens::list(l)? {
         for p in gens::manifest(l, n)?.roots() {
             roots.insert(parse_abs(p)?);
         }
     }
-    let live = plan::closure(roots, |p| match sys.store.info(p)? {
+    let live = plan::closure(roots, |p| match sys.store.kept(p)? {
         Some(i) => i.refs(),
         None => Ok(BTreeSet::new()),
     })?;
     let (mut count, mut freed) = (0, 0);
     for name in sys.store.list()? {
         match parse(&name) {
-            Ok(p) if live.contains(&p) && sys.store.info(&p)?.is_some() => {}
+            Ok(p) if live.contains(&p) && sys.store.kept(&p)?.is_some() => {}
             Ok(p) => {
-                freed += sys.store.info(&p)?.map_or(0, |i| i.nar_size);
+                freed += sys.store.kept(&p)?.map_or(0, |i| i.nar_size);
                 sys.store.delete(&p)?;
                 count += 1;
             }
@@ -529,7 +559,13 @@ fn gc(sys: &Sys, args: &[String]) -> Result<()> {
     }
     sys.store.sweep()?;
     fhs::sweep(l)?;
-    println!("deleted {count} paths, freed {}", human(freed));
+    println!("sgoinfre: deleted {count} paths, freed {}", human(freed));
+    if fhs::mounts().iter().any(|m| m.contains(&*temp_name(l))) {
+        println!("goinfre: temporary packages are in use, keeping them");
+    } else {
+        println!("goinfre: freed {}", human(sys.store.clear_temp()?));
+        devenv::clear(l)?;
+    }
     if args.iter().any(|a| a == "--cache") {
         let size = gens::dir_size(&l.cache);
         for d in ["sources", "build", "logs", "eval", "index"] {
@@ -717,7 +753,7 @@ fn doctor(sys: &Sys) -> Result<()> {
     if let Some(n) = gens::current(l) {
         let missing = gens::manifest(l, n)?
             .roots()
-            .map(|p| Ok(sys.store.info(&parse_abs(p)?)?.is_none()))
+            .map(|p| Ok(!sys.store.has(&parse_abs(p)?, Half::Kept)?))
             .collect::<Result<Vec<bool>>>()?
             .into_iter()
             .filter(|m| *m)

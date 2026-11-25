@@ -4,6 +4,7 @@
 mod build;
 mod commands;
 mod core;
+mod devenv;
 mod eval;
 mod fetch;
 mod fhs;
@@ -38,7 +39,9 @@ fn main() {
         eprintln!("pkg42: HOME is not set");
         std::process::exit(1);
     };
-    let result = if name != "pkg42" && layout.shims().join(&name).is_symlink() {
+    let result = if let Some(key) = devenv::started_as(&layout) {
+        devenv::shim(&layout, &key, &name, args)
+    } else if name != "pkg42" && layout.shims().join(&name).is_symlink() {
         runner::shim(&layout, &name, args)
     } else if let Some(r) = runner::entry(&layout, &args) {
         // Namespaces can only be made while there is one thread.

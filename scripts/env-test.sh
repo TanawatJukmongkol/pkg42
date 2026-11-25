@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# The shell hook and project environments. Uses throw-away directories; needs
+# the network.
+set -u
+PKG42=$(realpath "${1:-$HOME/goinfre/.pkg42-build/target/release/pkg42}")
+ID=pkg42-env-test-$$
+W=$(mktemp -d)
+export PKG42_CONFIG=$W/config PKG42_STATE=$W/state
+export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
+export HOOK_PKG42=$PKG42 W; unset __PKG42_ENV XDG_DATA_DIRS CC
+export PATH=/usr/local/bin:/usr/bin:/bin
+fails=0
+cleanup() { chmod -R u+w "$PKG42_ROOT" "$PKG42_CACHE" 2>/dev/null; rm -rf "$PKG42_ROOT" "$PKG42_CACHE" "$W"; }
+trap cleanup EXIT
+ok() { if "${@:2}" >"$W/out" 2>&1; then echo "ok    $1"; else echo "FAIL  $1"; sed 's/^/      /' "$W/out" | tail -12; fails=$((fails + 1)); fi; }
+# in_zsh CODE: an interactive zsh with the hook; `p` is a prompt, t fails loudly
+in_zsh() { (cd "$W" && zsh -fic 'pkg42() { $HOOK_PKG42 "$@" }
+eval "$($HOOK_PKG42 env zsh)"; p() { _pkg42_hook }; t() { eval "$1" || { print -r "not: $1"; exit 1 } }
+'"$1"); }
+in_bash() { (cd "$W" && bash --norc -c 'eval "$($HOOK_PKG42 env bash)"; p() { _pkg42_hook; }; t() { eval "$1" || { echo "not: $1"; exit 1; }; }
+'"$1"); }
+
+"$PKG42" init >/dev/null
+ok "add" "$PKG42" add hello
+echo "# profile"
+ok "commands are found" in_zsh 't "hello"'
+ok "new commands appear in an open shell" in_zsh 't "! whence cbonsai"; pkg42 add cbonsai; p; t "cbonsai -h"'
+ok "a command that moved is found" in_zsh 't "! whence -p lolcat | grep state"; hash lolcat=/nonexistent; pkg42 add lolcat; p; t "lolcat --version"'
+ok "removed commands go" in_zsh 't "whence cbonsai"; pkg42 remove cbonsai; p; t "! whence cbonsai"'
+sed -i 's|# env.${system} = .*|env.${system} = { EDITOR = "it'"'"'s $HOME"; FOO = 1; };|' "$PKG42_CONFIG/flake.nix"
+ok "variables of the flake" in_zsh 't "[[ -z \$FOO ]]"; pkg42 sync; p; t "[[ \$FOO = 1 ]]"; t "[[ \$EDITOR = it\\'"'"'s\\ \\\$HOME ]]"'
+ok "... in bash" in_bash 't "[ \$FOO = 1 ]"; t hello'
+ok "... can be changed by hand" in_zsh 'FOO=2; p; p; t "[[ \$FOO = 2 ]]"'
+sed -i 's|FOO = 1;||' "$PKG42_CONFIG/flake.nix"
+ok "... and go away" in_zsh 't "[[ \$FOO = 1 ]]"; pkg42 sync; p; t "[[ -z \${FOO+x} ]]"'
+ok "the exit status survives" in_bash 'false; p; t "[ $? = 1 ]"'
+ok "PATH does not grow" in_zsh 'a=$PATH; for i in 1 2 3; do p; done; t "[[ \$a = \$PATH ]]"; n=$(zsh -fic "eval \"\$(\$HOOK_PKG42 env zsh)\"; print -l \$path" | grep -cx "$W/state/bin"); t "[[ $n = 1 ]]"'
+ok "a prompt takes less than 20 ms" in_zsh 'zmodload zsh/datetime; a=$EPOCHREALTIME; for i in {1..50}; do p; done; b=$(( (EPOCHREALTIME - a) * 20 )); print $b ms; t "(( $b < 20 ))"'
+
+echo "# projects"
+mkdir -p "$W/proj/sub"; cat >"$W/proj/flake.nix" <<'N'
+{ inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  outputs = { self, nixpkgs }: let pkgs = nixpkgs.legacyPackages.x86_64-linux; in {
+    devShells.x86_64-linux.default = pkgs.mkShell {
+      packages = [ pkgs.tree pkgs.pkg-config pkgs.zlib ];
+      GREETING = "hi there";
+      shellHook = ''echo "hook ran" >&2; export HOOKED="$PWD"; export PATH="$PWD/scripts:$PATH"'';
+    };
+  }; }
+N
+cp "$PKG42_CONFIG/flake.lock" "$W/proj/flake.lock"
+ok "is not trusted at first" in_zsh 'cd proj 2>msg; p; t "grep -q \"pkg42 allow\" msg ../msg"; t "[[ -z \$GREETING ]]"'
+ok "allow" in_zsh 'cd proj; pkg42 allow; p; t "[[ \$GREETING = \"hi there\" ]]"; t "tree --version"; t "[[ \$HOOKED = $W/proj ]]"; t "[[ \$path[(r)$W/proj/scripts] = $W/proj/scripts ]]"'
+ok "packages on goinfre only" sh -c "ls -d $PKG42_CACHE/nix/store/*-tree-* && ! ls -d $PKG42_ROOT/nix/store/*-tree-*"
+ok "loads on cd, also below" in_zsh 'cd proj/sub; t "[[ \$GREETING = \"hi there\" ]]"; t "whence -p tree | grep -q $PKG42_CACHE/env"'
+ok "leaves without a trace" in_zsh 'a=$(env | sort | grep -v "^__PKG42\|^_=\|PWD="); cd proj; t "[[ -n \$GREETING ]]"; cd ..; b=$(env | sort | grep -v "^__PKG42\|^_=\|PWD="); diff <(print -r -- $a) <(print -r -- $b) || exit 1; t "! whence tree | grep -q env/"'
+ok "its compiler and libraries" in_zsh 'cd proj; print "#include <zlib.h>\n#include <stdio.h>\nint main(void){puts(zlibVersion());return 0;}" >z.c; t "gcc z.c -o z \$(pkg-config --cflags --libs zlib)"; t "readelf -d z | grep -q /nix/store"'
+ok "plain host tools stay the host's" in_zsh 'cd proj; t "[[ \$(whence -p ls) = /usr/bin/ls ]]"'
+ok "develop" sh -c "cd $W/proj && $PKG42 develop -c sh -c 'tree --version && test \"\$GREETING\" = \"hi there\"'"
+ok "in the view" in_zsh 'cd proj; t "pkg42 shell -c tree --version"'
+ok "bash" in_bash 'cd proj; p; t "[ \"\$GREETING\" = \"hi there\" ]"; t "tree --version"; cd ..; p; t "[ -z \"\$GREETING\" ]"'
+ok "gc, then loads again" in_zsh 'cd proj; pkg42 gc; p; t "tree --version"; t "[[ -n \$GREETING ]]"'
+sed -i 's/hi there/changed/' "$W/proj/flake.nix"
+ok "a changed flake is not trusted" in_zsh 'cd proj; t "[[ -z \$GREETING ]]"'
+ok "allow again" in_zsh 'cd proj; pkg42 allow; p; t "[[ \$GREETING = changed ]]"'
+ok "deny" in_zsh 'cd proj; pkg42 deny; p; t "[[ -z \$GREETING ]]"'
+sed -i 's/pkgs.tree/pkgs.nonsense-package/' "$W/proj/flake.nix"
+ok "a broken flake is reported once" in_zsh 'cd proj; pkg42 allow; p 2>e1; p 2>e2; t "grep -q nonsense e1"; t "! grep -q . e2"; t "hello"'
+sed -i 's/pkgs.nonsense-package/pkgs.tree/' "$W/proj/flake.nix"
+ok "reload" in_zsh 'cd proj; pkg42 allow; pkg42 reload; p; t "tree --version"'
+if type fish >/dev/null 2>&1; then
+    ok "fish" fish -N -c "$PKG42 env fish | source; cd $W/proj; _pkg42_hook; test \"\$GREETING\" = changed; and tree --version"
+else
+    ok "fish" "$PKG42" shell nixpkgs#fish -c fish -N -c "$PKG42 env fish | source; cd $W/proj; _pkg42_hook; test \"\$GREETING\" = changed; and tree --version"
+fi
+mv "$PKG42_ROOT" "$PKG42_ROOT.away"
+ok "prompts do not need sgoinfre" in_zsh 'p; t "print fine"'
+mv "$PKG42_ROOT.away" "$PKG42_ROOT"
+
+echo; echo "$fails failure(s)"; exit $((fails > 0))

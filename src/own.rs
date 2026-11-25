@@ -7,7 +7,7 @@ use crate::core::elf;
 use crate::generation::Manifest;
 use crate::layout::Layout;
 use crate::nar;
-use crate::store::{Info, mkdirs, parse_abs, sri, write_atomic};
+use crate::store::{Half, Info, mkdirs, parse_abs, sri, write_atomic};
 use crate::sys::Sys;
 use anyhow::{Context, Result};
 use nix_compat::store_path::StorePath;
@@ -46,7 +46,7 @@ pub fn adopt(sys: &Sys, m: &Manifest) -> Result<()> {
     let l = &sys.layout;
     for path in &m.paths {
         let p = parse_abs(path)?;
-        let src = sys.store.phys(&p);
+        let src = l.store().join(p.to_string());
         if !src.join("bin/pkg42").is_file() {
             continue;
         }
@@ -54,7 +54,7 @@ pub fn adopt(sys: &Sys, m: &Manifest) -> Result<()> {
         if installed(l).as_ref() == Some(&name) {
             return Ok(());
         }
-        let info = sys.store.info(&p)?.context("not in the store")?;
+        let info = sys.store.kept(&p)?.context("not in the store")?;
         if !is_static(&src.join("bin/pkg42")) || info.refs()?.iter().any(|r| *r != p) {
             eprintln!("warning: {name} cannot start without the store: not using it outside");
             return Ok(());
@@ -101,7 +101,7 @@ pub fn restore(sys: &Sys, wanted: &[StorePath]) -> Result<()> {
         let Ok(info) = serde_json::from_slice::<Info>(&json) else {
             continue;
         };
-        if sys.store.info(p)?.is_some()
+        if sys.store.has(p, Half::Kept)?
             || info.path != p.to_string()
             || !src.is_dir()
             || sri(&nar::summarise(&src, &None, &BTreeSet::new())?.hash) != info.nar_hash
@@ -110,8 +110,8 @@ pub fn restore(sys: &Sys, wanted: &[StorePath]) -> Result<()> {
         }
         sys.store.lock()?;
         sys.store
-            .place(p, |tmp| nar::copy_canonical(&src, &None, tmp))?;
-        sys.store.register(&info)?;
+            .place(p, Half::Kept, |tmp| nar::copy_canonical(&src, &None, tmp))?;
+        sys.store.register(&info, Half::Kept)?;
     }
     Ok(())
 }

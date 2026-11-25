@@ -8,3 +8,4 @@ pub mod plan;
 pub mod profile;
 pub mod refscan;
 pub mod sandbox;
+pub mod shellenv;

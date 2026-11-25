@@ -17,7 +17,7 @@ quiet() { ! grep -q "^building\|will be built" "$W/log"; }
 
 git clone -q . "$W/src"; cd "$W/src"
 git config user.name t; git config user.email t@example.org
-export TOOLCHAIN=$OLDPWD/.toolchain CARGO_TARGET_DIR=$OLDPWD/target
+export CARGO_TARGET_DIR=$HOME/goinfre/.pkg42-build/target
 echo "# install"
 ok "make install" make install
 ok "runs from home" "$P" --version
@@ -48,6 +48,7 @@ ok "a damaged copy is not put into the store" sh -c "$P sync 2>&1 | tee $W/log; 
 
 echo "# upgrade"
 sed -i '0,/^version = .*/s//version = "0.0.99"/' Cargo.toml; sed -i '/^name = "pkg42"/{n;s/".*"/"0.0.99"/}' Cargo.lock
+sed -i 's/ ls = flake.outputs.loader.*/ ls = [ ];/' src/nix/select.nix
 git commit -qam "test version"
 old=$("$P" --version)
 ok "make install" make install
@@ -60,6 +61,7 @@ ok "old version" sh -c "[ '$old' = \"\$($P --version)\" ]"
 ok "survives a kill" "$P" sync
 ok "update" "$P" update pkg42
 ok "new version again" sh -c "$P --version | grep 0.0.99"
+ok "an upgrade is the new version's work" sh -c "tr -d ' \n' <$PKG42_STATE/generations/\$(cat $PKG42_STATE/current)/manifest.json | grep '\"loader\":\[\]'"
 ok "doctor" "$P" doctor
 
 echo; echo "$fails failure(s)"; exit $((fails > 0))

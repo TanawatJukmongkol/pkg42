@@ -213,8 +213,9 @@ fn evaluate(
     let eval = Evaluator::new(sys.clone());
     let f = flake::open(sys, &eval, r, up)?;
     let key = Sha256::digest_display(format_args!(
-        "{}|{}|{}|{}|{:?}",
+        "{}|{:x}|{}|{}|{}|{:?}",
         env!("CARGO_PKG_VERSION"),
+        Sha256::digest_bytes(include_bytes!("nix/select.nix")),
         f.tree.path,
         f.dir,
         f.lock.render(),
@@ -306,7 +307,12 @@ fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
     }
     sys.store.lock()?;
     let n = gens::record(&sys.layout, &m)?;
+    let before = own::installed(&sys.layout);
     let bins = switch(sys, n, &m)?;
+    if own::installed(&sys.layout) != before {
+        // This was decided by the old pkg42; the new one may want something else.
+        return resync(sys);
+    }
     println!(
         "generation {n}: {} packages, {bins} commands",
         m.names.len()
@@ -323,6 +329,20 @@ fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
         println!("add this to ~/.zshrc:  eval \"$({me} env)\"");
     }
     Ok(())
+}
+
+/// Lets the pkg42 that has just been installed do it again.
+fn resync(sys: &Sys) -> Result<()> {
+    const ONCE: &str = "PKG42_RESYNC";
+    if std::env::var_os(ONCE).is_some() {
+        return Ok(());
+    }
+    eprintln!("installed another pkg42, which takes over");
+    let e = Command::new(sys.layout.shims().join("pkg42"))
+        .arg("sync")
+        .env(ONCE, "1")
+        .exec();
+    Err(e).context("running the installed pkg42")
 }
 
 /// Switches to a generation; returns the number of commands.

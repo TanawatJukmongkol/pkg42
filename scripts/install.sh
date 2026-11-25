@@ -16,13 +16,15 @@ git push -q "$mirror" HEAD:refs/heads/main
 pkg42=$state/bin/pkg42
 if ! "$pkg42" --version >/dev/null 2>&1; then
     make -s
-    pkg42=${CARGO_TARGET_DIR:-target}/release/pkg42
+    pkg42=${CARGO_TARGET_DIR:-$HOME/goinfre/.pkg42-build/target}/release/pkg42
 fi
 if [ ! -e "$config/flake.nix" ]; then
     "$pkg42" init "git+file://$mirror"
     "$pkg42" sync
 elif grep -q 'inputs.pkg42' "$config/flake.nix"; then
     "$pkg42" update pkg42
+    # Versions before 0.3.1 do not hand over to the new one.
+    "$state/bin/pkg42" sync
 else
     echo "$config/flake.nix has no input pkg42. Add this to it:" >&2
     echo "  inputs.pkg42.url = \"git+file://$mirror\";" >&2

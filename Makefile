@@ -1,9 +1,10 @@
-# All build artefacts and toolchains stay on goinfre; nothing is written to $HOME
-# except by `make install`.
-TOOLCHAIN ?= $(CURDIR)/.toolchain
+# All build artefacts and toolchains stay on goinfre, wherever this directory is;
+# nothing is written to $HOME except by `make install`.
+BUILD ?= $(HOME)/goinfre/.pkg42-build
+TOOLCHAIN ?= $(BUILD)/toolchain
 export RUSTUP_HOME := $(TOOLCHAIN)/rustup
 export CARGO_HOME := $(TOOLCHAIN)/cargo
-export CARGO_TARGET_DIR ?= $(CURDIR)/target
+export CARGO_TARGET_DIR ?= $(BUILD)/target
 CARGO := $(CARGO_HOME)/bin/cargo
 
 all: $(CARGO)

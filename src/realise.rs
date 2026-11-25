@@ -172,6 +172,20 @@ pub fn realise(sys: &Sys, known: &Known, wanted: &[StorePath], half: Half) -> Re
     Ok(())
 }
 
+/// "hello-2.12" of "/nix/store/<hash>-hello-2.12.drv".
+fn drv_name(d: &StorePath) -> String {
+    d.name().to_string().trim_end_matches(".drv").to_owned()
+}
+
+/// The first `n` and how many more.
+fn summary(names: &[String], n: usize) -> String {
+    let mut s = names.iter().take(n).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > n {
+        s += &format!(" and {} more", names.len() - n);
+    }
+    s
+}
+
 fn announce(plan: &Plan) {
     let subs: Vec<&Remote> = plan
         .values()
@@ -202,10 +216,13 @@ fn announce(plan: &Plan) {
         );
     }
     if !builds.is_empty() {
-        eprintln!("building {} derivations:", builds.len());
-        for d in builds {
-            eprintln!("  {d}");
-        }
+        // Names only; crates and the like can be many.
+        let names: Vec<String> = builds.iter().map(|d| drv_name(d)).collect();
+        eprintln!(
+            "building {} derivations: {}",
+            names.len(),
+            summary(&names, 8)
+        );
     }
 }
 
@@ -350,4 +367,18 @@ pub fn download(sys: &Sys, url: &str, hash: &NixHash, dest: &Path, exec: bool) -
         return Err(anyhow!("{url}: expected {hash}, got {got}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lists_are_cut() {
+        let v: Vec<String> = (1..=10).map(|i| format!("p{i}")).collect();
+        assert_eq!(summary(&v[..2], 8), "p1, p2");
+        assert_eq!(summary(&v, 3), "p1, p2, p3 and 7 more");
+        let d = crate::store::parse("0123456789abcdfghijklmnpqrsvwxyz-hello-2.12.drv").unwrap();
+        assert_eq!(drv_name(&d), "hello-2.12");
+    }
 }

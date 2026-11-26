@@ -51,6 +51,11 @@ not need sgoinfre.
   `shellHook`, so a changed `flake.nix` has to be allowed again. `pkg42 reload`
   makes the shell again, `pkg42 deny` stops it, and `pkg42 develop` enters it
   without the hook.
+* direnv's `use flake` works too: pkg42 puts a `nix` command among its shims that
+  answers `nix print-dev-env` with the same environment, so an `.envrc` such as
+  `use flake ./tools` loads after `direnv allow`, without `pkg42 allow`. It knows
+  only that (local flakes, the default devShell); a profile with real Nix in it
+  takes the name back.
 
 It also completes commands on Tab: package names for `add` (from the index that
 `search` downloads), installed ones for `remove`, generations for `rollback`.

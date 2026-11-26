@@ -78,6 +78,16 @@ sed -i 's/pkgs.tree/pkgs.nonsense-package/' "$W/proj/flake.nix"
 ok "a broken flake is reported once" in_zsh 'cd proj; pkg42 allow; p 2>e1; p 2>e2; t "grep -q nonsense e1"; t "! grep -q . e2"; t "hello"'
 sed -i 's/pkgs.nonsense-package/pkgs.tree/' "$W/proj/flake.nix"
 ok "reload" in_zsh 'cd proj; pkg42 allow; pkg42 reload; p; t "tree --version"'
+echo "# direnv"
+export DIRENV_CONFIG=$W/direnv
+NIXDIR=$PKG42_STATE/bin
+"$PKG42" add direnv >/dev/null 2>&1
+ok "a nix command" test -L "$NIXDIR/nix" -a -L "$NIXDIR/direnv"
+mkdir -p "$W/other"; echo 'use flake ../proj' >"$W/other/.envrc"
+in_direnv() { (cd "$W/other" && PATH=$NIXDIR:$PATH direnv allow . && PATH=$NIXDIR:$PATH direnv exec . bash -c "$1"); }
+ok "use flake" in_direnv 'test "$GREETING" = changed && tree --version'
+ok "... of the default devShell" sh -c "cd $W/other && echo 'use flake ../proj#default' >.envrc && PATH=$NIXDIR:\$PATH direnv allow . && PATH=$NIXDIR:\$PATH direnv exec . sh -c 'test \"\$GREETING\" = changed'"
+ok "other nix commands say what this is" sh -c "$NIXDIR/nix build 2>&1 | grep -q print-dev-env && ! $NIXDIR/nix build 2>/dev/null"
 if type fish >/dev/null 2>&1; then
     ok "fish" fish -N -c "$PKG42 env fish | source; cd $W/proj; _pkg42_hook; test \"\$GREETING\" = changed; and tree --version"
 else

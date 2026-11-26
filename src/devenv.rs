@@ -481,6 +481,32 @@ pub fn shim(l: &Layout, key: &str, name: &str, args: Vec<OsString>) -> Result<()
     runner::exec(l, &argv, &e.packages, false)
 }
 
+/// Code for bash that enters the devShell of the flake in `dir`, as
+/// `nix print-dev-env` writes it. direnv has asked the user already.
+pub fn print_dev_env(sys: &Rc<Sys>, dir: &Path) -> Result<()> {
+    let l = &sys.layout;
+    forget_failure(l, dir)?;
+    let (key, Some(e)) = load(sys, dir)? else {
+        bail!(
+            "{} has no devShells.{SYSTEM}.default",
+            dir.join("flake.nix").display()
+        );
+    };
+    let mut vars = e.vars;
+    let mut path = e.path;
+    path.push(envs(l).join(&key).join("bin").display().to_string());
+    path.extend(std::env::var("PATH").ok().filter(|p| !p.is_empty()));
+    vars.insert("PATH".into(), path.join(":"));
+    if let Some(v) = vars.remove("XDG_DATA_DIRS") {
+        let old =
+            std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+        vars.insert("XDG_DATA_DIRS".into(), format!("{v}:{old}"));
+    }
+    let changes = vars.into_iter().map(|(k, v)| (k, Some(v))).collect();
+    print!("{}", Shell::Bash.apply(&changes, false));
+    Ok(())
+}
+
 /// Runs `argv` in the devShell of the current directory.
 pub fn develop(sys: &Rc<Sys>, argv: &[OsString]) -> Result<()> {
     let dir = here(&sys.layout, None)?;

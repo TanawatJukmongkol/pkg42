@@ -255,6 +255,9 @@ pub fn write_tree(t: &Tree, at: &Path) -> Result<()> {
 /// One link per command, all pointing at this executable, which looks at argv[0].
 fn shims(dir: &Path, names: &BTreeSet<String>) -> Result<()> {
     mkdirs(dir)?;
+    // For direnv's `use flake`, if the profile has no Nix of its own.
+    let mut names = names.clone();
+    names.insert("nix".into());
     // The copy in home, if pkg42 is installed by itself.
     let own = dir.join("pkg42");
     let exe = match own.exists() {

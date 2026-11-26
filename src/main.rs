@@ -15,6 +15,7 @@ mod generation;
 mod http;
 mod layout;
 mod nar;
+mod nixcompat;
 mod own;
 mod realise;
 mod runner;
@@ -43,6 +44,14 @@ fn main() {
     };
     let result = if let Some(key) = devenv::started_as(&layout) {
         devenv::shim(&layout, &key, &name, args)
+    } else if nixcompat::wanted(&layout, &name) {
+        // Evaluation can recurse deeply when values are dropped.
+        std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn(move || nixcompat::main(layout, args))
+            .expect("spawning a thread")
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")))
     } else if name != "pkg42" && layout.shims().join(&name).is_symlink() {
         runner::shim(&layout, &name, args)
     } else if let Some(r) = runner::entry(&layout, &args) {

@@ -13,6 +13,8 @@ pub struct Layout {
     pub cache: PathBuf,
     /// $XDG_DATA_HOME: launchers and icons for the desktop
     pub data: PathBuf,
+    /// The login script the desktop reads: pkg42 puts the shims in its PATH
+    pub login: PathBuf,
 }
 
 impl Layout {
@@ -26,6 +28,7 @@ impl Layout {
             root: or("PKG42_ROOT", home.join("sgoinfre/pkg42")),
             cache: or("PKG42_CACHE", home.join("goinfre/.pkg42-cache")),
             data: or("XDG_DATA_HOME", home.join(".local/share")),
+            login: or("PKG42_LOGIN", home.join(".profile")),
         })
     }
 

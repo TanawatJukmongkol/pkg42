@@ -215,6 +215,9 @@ pub fn activate(l: &Layout, n: u32, m: &Manifest) -> Result<usize> {
     if let Err(e) = crate::desktop::install(l, m, &bins) {
         eprintln!("warning: launchers for the desktop: {e:#}");
     }
+    if let Err(e) = crate::desktop::login(l) {
+        eprintln!("warning: commands for the desktop: {e:#}");
+    }
     Ok(bins.len())
 }
 

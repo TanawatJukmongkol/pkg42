@@ -203,6 +203,76 @@ pub fn install(l: &Layout, m: &Manifest, bins: &BTreeSet<String>) -> Result<()> 
     Ok(())
 }
 
+const BEGIN: &str = "# >>> pkg42 >>>";
+const END: &str = "# <<< pkg42 <<<";
+
+/// `text` with pkg42's block for the shims in it, replaced or appended. `None`
+/// if the block has lost its end: then the file is left as it is.
+fn with_block(text: &str, shims: &Path) -> Option<String> {
+    let dir = shims.display().to_string().replace('\'', r"'\''");
+    let block = format!(
+        "{BEGIN}\n\
+         # The desktop cannot see pkg42's view: it finds the commands of packages\n\
+         # through their shims. `pkg42 sync` writes this block; edit outside it.\n\
+         case \":$PATH:\" in *':{dir}:'*) ;; *) PATH='{dir}':$PATH; export PATH ;; esac\n\
+         {END}\n"
+    );
+    let line = |l: &str| {
+        text.match_indices(l)
+            .find(|&(i, _)| i == 0 || text[..i].ends_with('\n'))
+    };
+    let Some((a, _)) = line(BEGIN) else {
+        let sep = match text {
+            "" => "",
+            t if t.ends_with("\n\n") => "",
+            t if t.ends_with('\n') => "\n",
+            _ => "\n\n",
+        };
+        return Some(format!("{text}{sep}{block}"));
+    };
+    let (b, _) = line(END).filter(|&(b, _)| b > a)?;
+    let rest = text[b + END.len()..]
+        .strip_prefix('\n')
+        .unwrap_or(&text[b + END.len()..]);
+    Some(format!("{}{block}{rest}", &text[..a]))
+}
+
+/// Puts the shims in the PATH of the desktop session, which reads `l.login` at
+/// login. Follows a link to the file, as dotfile managers make them.
+pub fn login(l: &Layout) -> Result<()> {
+    use anyhow::{Context, bail};
+    use std::io::ErrorKind::NotFound;
+    let at = match fs::canonicalize(&l.login) {
+        Ok(p) => p,
+        Err(e) if e.kind() == NotFound && fs::symlink_metadata(&l.login).is_err() => {
+            l.login.clone()
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", l.login.display())),
+    };
+    let (old, perm) = match fs::read_to_string(&at) {
+        Ok(s) => (s, fs::metadata(&at).ok().map(|m| m.permissions())),
+        Err(e) if e.kind() == NotFound => (String::new(), None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", at.display())),
+    };
+    let Some(new) = with_block(&old, &l.shims()) else {
+        bail!(
+            "{} has `{BEGIN}` but no `{END}` after it; not touching it",
+            at.display()
+        );
+    };
+    if new != old {
+        write_atomic(&at, new.as_bytes())?;
+        if let Some(p) = perm {
+            fs::set_permissions(&at, p)?;
+        }
+        eprintln!(
+            "{}: the desktop finds installed commands after the next login",
+            at.display()
+        );
+    }
+    Ok(())
+}
+
 /// Tells the desktop, if the host has the tools for it.
 fn refresh(data: &Path, want: &BTreeMap<PathBuf, Item>) {
     let apps = data.join("applications");
@@ -260,6 +330,47 @@ mod tests {
         assert_eq!(other, "Exec=firefox %u\nIcon=/s/x/i.png\n");
         assert_eq!(program("\"/a b/c\" d"), Some((0, 8)));
         assert_eq!(program("env"), None);
+    }
+
+    #[test]
+    fn login_block() {
+        let s = Path::new("/h/s");
+        let b = with_block("", s).unwrap();
+        assert!(b.starts_with(BEGIN) && b.ends_with(&format!("{END}\n")));
+        assert!(b.contains("*':/h/s:'*) ;; *) PATH='/h/s':$PATH;"));
+        // Appended after the user's lines, and kept in place when it changes.
+        let t = with_block("export A=1", s).unwrap();
+        assert_eq!(t, format!("export A=1\n\n{b}"));
+        assert_eq!(with_block(&t, s).unwrap(), t);
+        let around = format!("x\n{BEGIN}\nold\n{END}\ny\n");
+        assert_eq!(with_block(&around, s).unwrap(), format!("x\n{b}y\n"));
+        assert_eq!(with_block(&format!("{BEGIN}\nhalf\n"), s), None);
+        assert!(
+            with_block("", Path::new("/a'b"))
+                .unwrap()
+                .contains(r"'/a'\''b'")
+        );
+    }
+
+    #[test]
+    fn login_follows_links() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().display().to_string();
+        let l = Layout::from_env(|k| (k == "HOME").then(|| home.clone())).unwrap();
+        login(&l).unwrap();
+        let first = fs::read_to_string(&l.login).unwrap();
+        assert!(first.contains(&l.shims().display().to_string()));
+        let real = t.path().join("dotfiles-profile");
+        fs::rename(&l.login, &real).unwrap();
+        symlink(&real, &l.login).unwrap();
+        login(&l).unwrap();
+        assert!(
+            fs::symlink_metadata(&l.login)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), first);
     }
 
     #[test]

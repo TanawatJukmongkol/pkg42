@@ -141,6 +141,13 @@ menu shows them. Launchers start the programs through the shims; icons are links
 into the store. pkg42 keeps a list of what it wrote there and never replaces or
 removes a file of yours.
 
+The desktop cannot see the view, so `pkg42 sync` also puts the shims in the
+`PATH` of your session: it keeps a block between `# >>> pkg42 >>>` and
+`# <<< pkg42 <<<` in `~/.profile` (or `$PKG42_LOGIN`), which the desktop reads at
+login. Keyboard shortcuts, Alt+F2 and other programs then find installed commands
+by name after the next login. Edit the file outside the block; a link to it is
+followed.
+
 ### OpenGL and Vulkan
 
 Programs built by Nix find Nix's Mesa in `/run/opengl-driver`, as on NixOS. It is

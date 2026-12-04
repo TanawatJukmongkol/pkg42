@@ -289,25 +289,26 @@ fn realise_packages(
     half: Half,
     only_check: bool,
 ) -> Result<bool> {
-    let paths = |kind: (bool, bool)| -> Result<Vec<StorePath>> {
+    let paths = |kind: (bool, bool), opencl: bool| -> Result<Vec<StorePath>> {
         pkgs.iter()
-            .filter(|p| (p.driver, p.driver32) == kind)
+            .filter(|p| (p.driver, p.driver32) == kind && (opencl || !p.opencl))
             .flat_map(Package::installed)
             .map(|p| parse_abs(&p))
             .collect()
     };
     let mut graphics = None;
     for kind in [(false, false), (true, false), (false, true)] {
-        let paths = paths(kind)?;
-        let needed = if kind == (false, false) || paths.is_empty() {
+        let needed = if kind == (false, false) || paths(kind, true)?.is_empty() {
             true
         } else {
-            let (wide, narrow) = match graphics {
+            let g = match graphics {
                 Some(g) => g,
                 None => *graphics.insert(uses_graphics(sys, pkgs)?),
             };
-            if kind.0 { wide } else { narrow }
+            if kind.0 { g.wide } else { g.narrow }
         };
+        let opencl = graphics.is_some_and(|g| g.opencl);
+        let paths = paths(kind, opencl)?;
         if paths.is_empty() || !needed {
             continue;
         }
@@ -327,17 +328,28 @@ fn realise_packages(
     Ok(true)
 }
 
+/// Which drivers the closure loads.
+#[derive(Clone, Copy, Debug, Default)]
+struct Graphics {
+    /// OpenGL, Vulkan or OpenCL, from 64-bit programs.
+    wide: bool,
+    /// The same from 32-bit programs.
+    narrow: bool,
+    /// OpenCL from 64-bit programs.
+    opencl: bool,
+}
+
 /// Does anything in the closure load OpenGL, Vulkan or OpenCL drivers, as 64-bit
 /// and as 32-bit programs? They are too big to have otherwise. Steam's closure
 /// has both.
-fn uses_graphics(sys: &Sys, pkgs: &[Package]) -> Result<(bool, bool)> {
+fn uses_graphics(sys: &Sys, pkgs: &[Package]) -> Result<Graphics> {
     let roots = pkgs
         .iter()
         .filter(|p| !p.driver && !p.driver32)
         .flat_map(Package::installed)
         .map(|p| parse_abs(&p))
         .collect::<Result<Vec<_>>>()?;
-    let (mut wide, mut narrow) = (false, false);
+    let mut g = Graphics::default();
     for p in sys.store.closure(roots)? {
         let n = p.name().to_string();
         let lib = if n.starts_with("libglvnd-") {
@@ -352,12 +364,13 @@ fn uses_graphics(sys: &Sys, pkgs: &[Package]) -> Result<(bool, bool)> {
         // The name says nothing about the word size; the ELF class does.
         let abs = p.to_absolute_path();
         if elf_class(&sys.layout, &format!("{abs}/{lib}")) == Some(1) {
-            narrow = true;
+            g.narrow = true;
         } else {
-            wide = true;
+            g.wide = true;
+            g.opencl |= lib == "lib/libOpenCL.so.1";
         }
     }
-    Ok((wide, narrow))
+    Ok(g)
 }
 
 /// 1 for 32-bit, 2 for 64-bit, if `p` is an ELF file in the store.
@@ -400,11 +413,19 @@ fn config_ref(sys: &Sys) -> Result<FlakeRef> {
 fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
     let pkgs = obtain(sys, &config_ref(sys)?, up, None)?;
     let mut m = Manifest::of(&pkgs);
-    let (wide, narrow) = uses_graphics(sys, &pkgs)?;
-    if !wide {
+    let g = uses_graphics(sys, &pkgs)?;
+    if !g.wide {
         m.drivers.clear();
     }
-    if !narrow {
+    if !g.opencl {
+        let cl: Vec<String> = pkgs
+            .iter()
+            .filter(|p| p.opencl)
+            .flat_map(Package::installed)
+            .collect();
+        m.drivers.retain(|d| !cl.contains(d));
+    }
+    if !g.narrow {
         m.drivers32.clear();
     }
     sys.store.lock()?;

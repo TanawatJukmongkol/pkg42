@@ -109,6 +109,7 @@ echo "# graphics"
 ok "no drivers without need" v '! ls /run/opengl-driver'
 ok "add a program that uses OpenGL" "$PKG42" add mesa-demos
 ok "drivers" v 'ls /run/opengl-driver/lib/dri /run/opengl-driver/share/glvnd/egl_vendor.d'
+ok "... but not OpenCL's, nearly 1 GiB" v '! ls /run/opengl-driver/etc/OpenCL'
 ok "EGL works" v 'eglinfo -B 2>&1 | tee egl | grep -i "opengl.*renderer"'
 ok "with Nix's Mesa only" v 'LD_DEBUG=files eglinfo -B 2>&1 | grep "calling init" >maps; ! grep " /lib/\| /usr/lib/" maps'
 ok "the rest of /run is there" v "[ \$(ls /run | wc -l) -ge $(ls /run | wc -l) ] && touch /run/user/$(id -u)/$ID && rm /run/user/$(id -u)/$ID"
@@ -124,6 +125,9 @@ ok "64-bit drivers stay" v 'eglinfo -B 2>&1 | grep -i "opengl.*renderer"'
 ok "a program that uses OpenCL instead" sh -c "$PKG42 add clinfo && $PKG42 remove mesa-demos"
 ok "OpenCL vendors in the drivers" v 'grep -l RusticlOpenCL /run/opengl-driver/etc/OpenCL/vendors/*.icd'
 ok "OpenCL works: rusticl" v 'clinfo -l 2>&1 | tee cl | grep -i "platform.*rusticl"'
+# Without RUSTICL_ENABLE, rusticl shows AMD and Intel GPUs as no device at all.
+ok "... on the GPU, if there is one" v 'ls /dev/dri/renderD* >/dev/null 2>&1 || exit 0; [ "$RUSTICL_ENABLE" = radeonsi,iris ] && clinfo -l 2>&1 | grep -i "device"'
+ok "... unless RUSTICL_ENABLE says otherwise" v '[ "$(RUSTICL_ENABLE=llvmpipe '"$PKG42"' shell -- sh -c "echo \$RUSTICL_ENABLE")" = llvmpipe ]'
 ok "the host's OpenCL vendors stay in /etc" v "[ \"\$(ls /etc/OpenCL/vendors 2>&1)\" = \"$(ls /etc/OpenCL/vendors 2>&1)\" ]"
 echo "# two halves of the store"
 T=$PKG42_CACHE/nix/store; K=$PKG42_ROOT/nix/store

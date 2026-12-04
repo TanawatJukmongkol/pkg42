@@ -32,6 +32,10 @@ pub struct Package {
     /// From `drivers32`: the same for 32-bit programs.
     #[serde(default)]
     pub driver32: bool,
+    /// A driver for OpenCL only (the default Mesa's rusticl): big, so it is
+    /// there only if a 64-bit program loads OpenCL.
+    #[serde(default)]
+    pub opencl: bool,
     /// The `env` output; such an entry has no outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vars: Option<BTreeMap<String, String>>,

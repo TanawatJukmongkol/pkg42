@@ -61,11 +61,11 @@ in
       gc = flake.outputs.gc or null;
       keep = gc.keep or 3;
       mesa = flake.inputs.nixpkgs.legacyPackages.${system}.mesa or null;
-      # With Mesa's OpenCL (rusticl): etc/OpenCL/vendors, as Nix's ocl-icd reads it.
-      ds =
-        flake.outputs.drivers.${system} or (
-          if mesa == null then [ ] else [ mesa ] ++ (if mesa ? opencl then [ mesa.opencl ] else [ ])
-        );
+      ds = flake.outputs.drivers.${system} or (if mesa == null then [ ] else [ mesa ]);
+      # With the default drivers, Mesa's OpenCL (rusticl): etc/OpenCL/vendors, as
+      # Nix's ocl-icd reads it. Nearly 1 GiB, so only for programs that use OpenCL.
+      cls =
+        if flake.outputs ? drivers || mesa == null || !(mesa ? opencl) then [ ] else [ mesa.opencl ];
       mesa32 =
         if system == "x86_64-linux" then
           flake.inputs.nixpkgs.legacyPackages.${system}.pkgsi686Linux.mesa or null
@@ -77,6 +77,7 @@ in
     map (n: describe n ps.${n}) (builtins.attrNames ps)
     ++ map (d: describe "loader" d // out d // { loader = true; }) ls
     ++ map (d: describe "drivers" d // out d // { driver = true; }) ds
+    ++ map (d: describe "drivers" d // out d // { driver = true; opencl = true; }) cls
     ++ map (d: describe "drivers32" d // out d // { driver32 = true; }) ds32
     ++ (
       if gc == null then

@@ -176,7 +176,10 @@ followed.
 Programs built by Nix find Nix's Mesa in `/run/opengl-driver`, as on NixOS. It is
 downloaded only if an installed package uses OpenGL, Vulkan or OpenCL. OpenCL
 comes from Mesa's rusticl, which runs on the GPU; its entry is in
-`/run/opengl-driver/etc/OpenCL/vendors`, where Nix's OpenCL loader looks. Set
+`/run/opengl-driver/etc/OpenCL/vendors`, where Nix's OpenCL loader looks. It is
+nearly 1 GiB, so it comes only with a program that uses OpenCL. Rusticl shows
+AMD and Intel GPUs only when they are named: the view sets
+`RUSTICL_ENABLE=radeonsi,iris` unless you set it yourself. Set
 `drivers.x86_64-linux` in your `flake.nix` for other drivers. Host programs use
 the host's (`/etc/OpenCL/vendors` stays the host's). The host's libraries never
 get into programs built by Nix.

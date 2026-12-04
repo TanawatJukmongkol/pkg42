@@ -148,6 +148,12 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
             cmd.env(k, v);
         }
     }
+    // Rusticl leaves out most GPUs unless they are named: AMD's and Intel's.
+    if std::env::var_os("RUSTICL_ENABLE").is_none()
+        && Path::new("/run/opengl-driver/etc/OpenCL/vendors/rusticl.icd").exists()
+    {
+        cmd.env("RUSTICL_ENABLE", "radeonsi,iris");
+    }
     Err(cmd.exec()).with_context(|| format!("running {}", prog.to_string_lossy()))
 }
 

@@ -39,7 +39,7 @@ fn main() {
         .into_owned();
     let args: Vec<OsString> = args.collect();
     let Some(layout) = Layout::from_env(|k| std::env::var(k).ok()) else {
-        eprintln!("pkg42: HOME is not set");
+        eprintln!("pkg: HOME is not set");
         std::process::exit(1);
     };
     let result = if let Some(key) = devenv::started_as(&layout) {
@@ -52,7 +52,9 @@ fn main() {
             .expect("spawning a thread")
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")))
-    } else if !matches!(name.as_str(), "pkg42" | "pkg") && layout.shims().join(&name).is_symlink() {
+    } else if !matches!(name.as_str(), own::COMMAND | own::OLD_COMMAND)
+        && layout.shims().join(&name).is_symlink()
+    {
         runner::shim(&layout, &name, args)
     } else if let Some(r) = runner::entry(&layout, &args) {
         // Namespaces can only be made while there is one thread.
@@ -67,7 +69,7 @@ fn main() {
             .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")))
     };
     if let Err(e) = result {
-        eprintln!("pkg42: {e:#}");
+        eprintln!("pkg: {e:#}");
         std::process::exit(1);
     }
     // Skips dropping the evaluator's heap.

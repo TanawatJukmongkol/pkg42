@@ -18,7 +18,7 @@ pub const PROBE: &str = "__probe";
 /// Command that runs `argv` in the view. `extra` packages come first.
 pub fn command(argv: &[OsString], extra: &[String], fakeroot: bool) -> Command {
     let mut c = Command::new("/proc/self/exe");
-    c.arg0("pkg42")
+    c.arg0(crate::own::COMMAND)
         .arg(ENTER)
         .arg(if fakeroot { "fakeroot" } else { "" })
         .arg(extra.join(":"))
@@ -28,7 +28,7 @@ pub fn command(argv: &[OsString], extra: &[String], fakeroot: bool) -> Command {
 
 /// Replaces this process by such a command, from any thread.
 pub fn reenter(argv: &[OsString], extra: &[String], fakeroot: bool) -> Result<()> {
-    Err(command(argv, extra, fakeroot).exec()).context("starting pkg42 again")
+    Err(command(argv, extra, fakeroot).exec()).context("starting pkg again")
 }
 
 /// The other side of `reenter`: `None` if these are not its arguments.

@@ -17,13 +17,17 @@ use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+/// The command. Before 0.6.4 it was `pkg42`.
+pub const COMMAND: &str = "pkg";
+pub const OLD_COMMAND: &str = "pkg42";
+
 /// Link in the directory of shims.
 fn link(l: &Layout) -> PathBuf {
-    l.shims().join("pkg42")
+    l.shims().join(COMMAND)
 }
 
 fn target(name: &str) -> PathBuf {
-    Path::new("../self").join(name).join("bin/pkg42")
+    Path::new("../self").join(name).join("bin").join(COMMAND)
 }
 
 /// Name of the store path the copy in home is of.
@@ -47,7 +51,9 @@ pub fn adopt(sys: &Sys, m: &Manifest) -> Result<()> {
     for path in &m.paths {
         let p = parse_abs(path)?;
         let src = l.store().join(p.to_string());
-        if !src.join("bin/pkg42").is_file() {
+        let exe = src.join("bin").join(COMMAND);
+        // `pkg` is a common name: only pkg42's own package counts.
+        if !p.to_string().contains("-pkg42-") || !exe.is_file() {
             continue;
         }
         let name = p.to_string();
@@ -55,7 +61,7 @@ pub fn adopt(sys: &Sys, m: &Manifest) -> Result<()> {
             return Ok(());
         }
         let info = sys.store.kept(&p)?.context("not in the store")?;
-        if !is_static(&src.join("bin/pkg42")) || info.refs()?.iter().any(|r| *r != p) {
+        if !is_static(&exe) || info.refs()?.iter().any(|r| *r != p) {
             eprintln!("warning: {name} cannot start without the store: not using it outside");
             return Ok(());
         }
@@ -74,7 +80,7 @@ pub fn adopt(sys: &Sys, m: &Manifest) -> Result<()> {
             &serde_json::to_vec(&info)?,
         )?;
         mkdirs(&l.shims())?;
-        let new = l.shims().join(".pkg42");
+        let new = l.shims().join(format!(".{COMMAND}"));
         let _ = fs::remove_file(&new);
         symlink(target(&name), &new)?;
         fs::rename(&new, link(l))?;

@@ -9,10 +9,11 @@ Licensed under GPL-3.0-only (see `LICENSE`).
 ## Install
 
     make install      # builds pkg42 with cargo, which then builds and installs itself
-    echo 'eval "$(~/.local/share/pkg42/bin/pkg42 env)"' >> ~/.zshrc   # shell hook
+    echo 'eval "$(~/.local/share/pkg42/bin/pkg env)"' >> ~/.zshrc   # shell hook
     pkg doctor
 
-The command is `pkg`; `pkg42` is the same command under its long name.
+The command is `pkg`. Before 0.6.4 it was `pkg42`: if your `~/.zshrc` says
+`eval "$(pkg42 env)"`, make it `eval "$(pkg env)"` before you upgrade.
 
 pkg42 is a package of its own profile. `make install` makes this repository's
 GitHub remote (`origin`) the input `pkg42` of your profile, so you get what is

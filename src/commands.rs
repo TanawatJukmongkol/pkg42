@@ -30,7 +30,6 @@ use std::rc::Rc;
 
 const HELP: &str = "\
 pkg - pkg42, rootless flake package manager for 42 workstations
-(`pkg42` is the same command)
 
   init [REF]               create ~/.config/pkg42/flake.nix; REF is a flake that
                            provides pkg42, which then installs itself
@@ -124,7 +123,7 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
             Ok(())
         }
         "--version" | "-V" => {
-            println!("pkg42 {}", env!("CARGO_PKG_VERSION"));
+            println!("pkg {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         c => bail!("unknown command '{c}' (see pkg help)"),
@@ -195,6 +194,9 @@ fn edit(sys: &Rc<Sys>, names: &[String], add: bool) -> Result<()> {
         );
     }
     let old = read_packages(sys)?;
+    if add {
+        known_names(sys, &names)?;
+    }
     if !add && let Some(n) = names.iter().find(|n| !old.contains(n)) {
         bail!("'{n}' is not in packages.json");
     }
@@ -211,6 +213,35 @@ fn edit(sys: &Rc<Sys>, names: &[String], add: bool) -> Result<()> {
     sync(sys, &Update::Nothing).inspect_err(|_| {
         let _ = write(&old);
     })
+}
+
+/// Refuses names that the search index, if there is one already, does not know:
+/// before packages.json is written, so that even a sync that gets killed cannot
+/// leave a typo behind.
+fn known_names(sys: &Sys, names: &[String]) -> Result<()> {
+    let Ok(text) = fs::read_to_string(names_file(&index_path(sys))) else {
+        return Ok(());
+    };
+    let index: Vec<&str> = text.lines().collect();
+    for n in names {
+        if index.binary_search(&n.as_str()).is_ok() {
+            continue;
+        }
+        let near: Vec<&str> = index
+            .iter()
+            .filter(|i| i.contains(n.as_str()))
+            .take(5)
+            .copied()
+            .collect();
+        match near.is_empty() {
+            true => bail!("nixpkgs has no package '{n}' (pkg search {n})"),
+            false => bail!(
+                "nixpkgs has no package '{n}'; did you mean: {}",
+                near.join(", ")
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Evaluates an installable, going through the evaluation cache. The evaluator
@@ -345,10 +376,10 @@ fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
         m.names.len()
     );
     if std::env::var_os(devenv::STATE).is_none() {
-        let own = sys.layout.shims().join("pkg42");
+        let own = sys.layout.shims().join(own::COMMAND);
         let me = match own.exists() {
             true => own.display().to_string(),
-            false => "pkg42".into(),
+            false => own::COMMAND.into(),
         };
         println!("put this in ~/.zshrc, or open a new shell if it is:  eval \"$({me} env)\"");
     }
@@ -362,7 +393,7 @@ fn resync(sys: &Sys) -> Result<()> {
         return Ok(());
     }
     eprintln!("installed another pkg42, which takes over");
-    let e = Command::new(sys.layout.shims().join("pkg42"))
+    let e = Command::new(sys.layout.shims().join(own::COMMAND))
         .arg("sync")
         .env(ONCE, "1")
         .exec();
@@ -779,7 +810,7 @@ fn doctor(sys: &Sys) -> Result<()> {
     check(
         "FHS view",
         Command::new("/proc/self/exe")
-            .arg0("pkg42")
+            .arg0(own::COMMAND)
             .arg(runner::PROBE)
             .output()
             .map_err(|e| e.to_string())

@@ -21,7 +21,12 @@ let
 in
 flake: system:
 let
-  d = flake.outputs.devShells.${system}.default or flake.outputs.devShell.${system} or null;
+  o = flake.outputs;
+  # As `nix develop` and `nix print-dev-env`: without a devShell, the build
+  # environment of the default package.
+  d =
+    o.devShells.${system}.default or o.devShell.${system} or o.packages.${system}.default
+      or o.defaultPackage.${system} or null;
   env = derivation (
     removeAttrs d.drvAttrs unwanted
     // {

@@ -184,8 +184,10 @@ impl Shell {
                 "_pkg42_hook() {{\n\
                  \x20 [[ -x {q} ]] && eval \"$({run})\"\n\
                  \x20 # compinit runs after this file, so completion is set up at the first prompt.\n\
-                 \x20 if (( ! ${{+_pkg42_compdef}} && $+functions[compdef] && $+functions[_pkg42] )); then\n\
-                 \x20   compdef _pkg42 pkg pkg42; _pkg42_compdef=1\n\
+                 \x20 # Without ours, zsh would complete `pkg` as Solaris's, running `pkg -R`.\n\
+                 \x20 if (( ! ${{+_pkg42_compdef}} && $+functions[compdef] )); then\n\
+                 \x20   if (( $+functions[_pkg42] )); then compdef _pkg42 pkg; else compdef -d pkg; fi\n\
+                 \x20   _pkg42_compdef=1\n\
                  \x20 fi\n\
                  }}\n\
                  autoload -Uz add-zsh-hook\n\
@@ -227,10 +229,10 @@ impl Shell {
                  \x20 done\n\
                  \x20 if [[ ${{#COMPREPLY[@]}} = 1 && ${{COMPREPLY[0]}} == *[#/] ]]; then compopt -o nospace; fi\n\
                  }}\n\
-                 complete -F _pkg42_complete pkg pkg42\n"
+                 complete -F _pkg42_complete pkg\n"
             ),
             Self::Fish => format!(
-                "complete -c pkg -c pkg42 -f -a '({q} complete -- (commandline -opc)[2..-1] (commandline -ct))'\n"
+                "complete -c pkg -f -a '({q} complete -- (commandline -opc)[2..-1] (commandline -ct))'\n"
             ),
         }
     }

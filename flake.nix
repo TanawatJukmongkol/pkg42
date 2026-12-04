@@ -12,6 +12,12 @@
       manifest = (lib.importTOML ./Cargo.toml).package;
     in
     {
+      # For `use flake` (direnv) and `pkg develop`. Without it they would take
+      # the package's build environment, whose RUSTFLAGS are for that build only.
+      devShells.${system}.default = pkgs.mkShell {
+        packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ];
+      };
+
       packages.${system} = rec {
         default = pkg42;
 
@@ -45,9 +51,9 @@
           stripAllList = [ "bin" ];
           postFixup = ''
             shell=$(grep -o '/nix/store/[^"]*-busybox-[^"]*' src/realise.rs)
-            nuke-refs -e "$shell" $out/bin/pkg42
-            grep -qaF "$shell" $out/bin/pkg42
-            if readelf -l $out/bin/pkg42 | grep -q INTERP; then
+            nuke-refs -e "$shell" $out/bin/pkg
+            grep -qaF "$shell" $out/bin/pkg
+            if readelf -l $out/bin/pkg | grep -q INTERP; then
               echo "pkg42 is not static"
               exit 1
             fi
@@ -56,7 +62,7 @@
             inherit (manifest) description;
             license = lib.licenses.gpl3Only;
             platforms = [ system ];
-            mainProgram = "pkg42";
+            mainProgram = "pkg";
           };
         };
       };

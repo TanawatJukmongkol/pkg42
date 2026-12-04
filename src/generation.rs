@@ -3,6 +3,7 @@ use crate::core::profile::{self, Conflict, Kind, Tree};
 use crate::flake::Package;
 use crate::layout::Layout;
 use crate::nar;
+use crate::own;
 use crate::store::{mkdirs, write_atomic};
 use crate::vfs;
 use anyhow::{Context, Result};
@@ -258,17 +259,25 @@ fn shims(dir: &Path, names: &BTreeSet<String>) -> Result<()> {
     // For direnv's `use flake`, if the profile has no Nix of its own.
     let mut names = names.clone();
     names.insert("nix".into());
-    // The command's short name; `pkg42` stays as the long one.
-    names.insert("pkg".into());
-    // The copy in home, if pkg42 is installed by itself.
-    let own = dir.join("pkg42");
-    let exe = match own.exists() {
-        true => own,
-        false => std::env::current_exe()?,
+    names.remove(own::OLD_COMMAND);
+    // The copy in home, if pkg42 is installed by itself: `pkg`, or `pkg42` while
+    // the profile still has a pkg42 from before the rename. That one is kept
+    // until a new one is installed, and `pkg` leads to it.
+    let ours = |n: &str| {
+        let p = dir.join(n);
+        fs::read_link(&p).is_ok_and(|t| t.starts_with("../self")) && p.exists()
+    };
+    let (exe, own) = if ours(own::COMMAND) {
+        (dir.join(own::COMMAND), own::COMMAND)
+    } else if ours(own::OLD_COMMAND) {
+        names.insert(own::COMMAND.into());
+        (dir.join(own::OLD_COMMAND), own::OLD_COMMAND)
+    } else {
+        (std::env::current_exe()?, "")
     };
     for e in fs::read_dir(dir)? {
         let e = e?;
-        if e.file_name() == "pkg42" {
+        if e.file_name() == own {
             continue;
         }
         let name = e.file_name().to_string_lossy().into_owned();
@@ -278,10 +287,7 @@ fn shims(dir: &Path, names: &BTreeSet<String>) -> Result<()> {
             fs::remove_file(e.path())?;
         }
     }
-    for n in names
-        .iter()
-        .filter(|n| *n != "pkg42" && !n.starts_with('.'))
-    {
+    for n in names.iter().filter(|n| *n != own && !n.starts_with('.')) {
         let p = dir.join(n);
         if fs::symlink_metadata(&p).is_err() {
             symlink(&exe, &p).with_context(|| format!("creating shim {}", p.display()))?;

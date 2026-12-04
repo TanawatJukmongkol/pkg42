@@ -27,22 +27,29 @@ else
     url="git+file://$mirror"
 fi
 
-pkg42=$state/bin/pkg42
-if ! "$pkg42" --version >/dev/null 2>&1; then
+built=${CARGO_TARGET_DIR:-$HOME/goinfre/.pkg42-build/target}/release/pkg
+pkg=$state/bin/pkg
+# Before 0.6.4 the command was pkg42.
+[ -L "$state/bin/pkg42" ] && "$state/bin/pkg42" --version >/dev/null 2>&1 && pkg=$state/bin/pkg42
+if ! "$pkg" --version >/dev/null 2>&1; then
     make -s
-    pkg42=${CARGO_TARGET_DIR:-$HOME/goinfre/.pkg42-build/target}/release/pkg42
+    pkg=$built
 fi
 if [ ! -e "$config/flake.nix" ]; then
-    "$pkg42" init "$url"
-    "$pkg42" sync
+    "$pkg" init "$url"
+    "$pkg" sync
 elif grep -q 'inputs.pkg42' "$config/flake.nix"; then
     # Point an older profile (home mirror) at where pkg42 comes from now.
     if ! grep -qF "inputs.pkg42.url = \"$url\";" "$config/flake.nix"; then
         sed -i "s#^\([[:space:]]*inputs\.pkg42\.url = \)\"git+file://[^\"]*\";#\1\"$url\";#" "$config/flake.nix"
     fi
-    "$pkg42" update pkg42
-    # Versions before 0.3.1 do not hand over to the new one.
-    "$state/bin/pkg42" sync
+    "$pkg" update pkg42
+    # Versions before 0.3.1 do not hand over to the new one, and versions before
+    # 0.6.4 cannot (they look for bin/pkg42): a pkg built here finishes.
+    case $(readlink "$state/bin/pkg" 2>/dev/null) in
+    ../self/*) "$state/bin/pkg" sync ;;
+    *) [ -x "$built" ] || make -s; "$built" sync ;;
+    esac
 else
     echo "$config/flake.nix has no input pkg42. Add this to it:" >&2
     echo "  inputs.pkg42.url = \"$url\";" >&2
@@ -52,12 +59,20 @@ else
 fi
 
 # So that `pkg` works before the shell hook has run. Replaces only what is ours.
-for name in pkg pkg42; do
-    bin=${PKG42_BIN:-$HOME/.local/bin}/$name
-    if [ -L "$bin" ] || [ ! -e "$bin" ] || "$bin" --version 2>/dev/null | grep -q '^pkg42 '; then
-        mkdir -p "$(dirname "$bin")"
-        ln -sfn "$state/bin/pkg42" "$bin"
-    else
-        echo "note: $bin is something else; not touching it" >&2
-    fi
-done
+ours() { [ ! -e "$1" ] || [ -L "$1" ] || "$1" --version 2>/dev/null | grep -Eq '^pkg(42)? '; }
+bins=${PKG42_BIN:-$HOME/.local/bin}
+if ours "$bins/pkg"; then
+    mkdir -p "$bins"
+    ln -sfn "$state/bin/pkg" "$bins/pkg"
+else
+    echo "note: $bins/pkg is something else; not touching it" >&2
+fi
+# The old name goes, if it is our link and the new copy has taken over.
+case $(readlink "$state/bin/pkg" 2>/dev/null) in
+../self/*)
+    case $(readlink "$bins/pkg42" 2>/dev/null) in
+    "$state"/bin/*) rm -f "$bins/pkg42" ;;
+    esac
+    ;;
+*) ours "$bins/pkg42" && ln -sfn "$state/bin/pkg42" "$bins/pkg42"; echo "note: still the pkg42 from before the rename: push, then make install again" >&2 ;;
+esac

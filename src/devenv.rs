@@ -161,7 +161,7 @@ pub fn hook(l: &Layout, arg: Option<&String>) -> Result<()> {
     };
     let shell = Shell::parse(&name)
         .with_context(|| format!("'{name}' is not zsh, bash or fish: pkg env SHELL"))?;
-    let own = l.shims().join("pkg42");
+    let own = l.shims().join(crate::own::COMMAND);
     let exe = match own.exists() {
         true => own,
         false => std::env::current_exe()?,
@@ -246,10 +246,10 @@ pub fn export(sys: &Rc<Sys>, shell: &str) -> Result<()> {
     if w.told != old.told {
         match w.told.as_str() {
             "" if old.told.starts_with("using ") => {
-                eprintln!("pkg42: left {}", old.told.trim_start_matches("using "));
+                eprintln!("pkg: left {}", old.told.trim_start_matches("using "));
             }
             "" => {}
-            t => eprintln!("pkg42: {t}"),
+            t => eprintln!("pkg: {t}"),
         }
     }
     let (mut changes, state) = shellenv::transition(&old, &w, |k| std::env::var(k).ok());
@@ -271,7 +271,7 @@ fn load(sys: &Rc<Sys>, dir: &Path) -> Result<(String, Option<DevEnv>)> {
     if let Ok(e) = fs::read_to_string(failure(l, dir)) {
         bail!("{e}\n(`pkg reload` tries again)");
     }
-    eprintln!("pkg42: loading {}", dir.join("flake.nix").display());
+    eprintln!("pkg: loading {}", dir.join("flake.nix").display());
     let r = make(sys, dir);
     if let Err(e) = &r {
         mkdirs(&envs(l))?;
@@ -332,7 +332,7 @@ fn make(sys: &Rc<Sys>, dir: &Path) -> Result<DevEnv> {
     let tmp = Scratch::new(&envs(l))?;
     let new = tmp.0.join("env");
     mkdirs(&new.join("bin"))?;
-    let own = l.shims().join("pkg42");
+    let own = l.shims().join(crate::own::COMMAND);
     let exe = match own.exists() {
         true => own,
         false => std::env::current_exe()?,
@@ -495,7 +495,7 @@ pub fn print_dev_env(sys: &Rc<Sys>, dir: &Path) -> Result<()> {
     forget_failure(l, dir)?;
     let (key, Some(e)) = load(sys, dir)? else {
         bail!(
-            "{} has no devShells.{SYSTEM}.default",
+            "{} has no devShells.{SYSTEM}.default nor packages.{SYSTEM}.default",
             dir.join("flake.nix").display()
         );
     };

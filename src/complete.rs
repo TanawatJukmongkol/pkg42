@@ -1,4 +1,4 @@
-//! Tab completion: `pkg42 complete -- WORDS...` prints candidates for the last
+//! Tab completion: `pkg complete -- WORDS...` prints candidates for the last
 //! word, one per line, with a tab before a description. Candidates that end in
 //! `#` or `/` are not finished: the shell adds no space after them.
 use crate::commands::{index_path, names_file};
@@ -40,7 +40,7 @@ const LIMIT: usize = 2000;
 /// Off until it has guardrails: it was suspected of freezing a workstation (a
 /// missing index made every Tab spawn a background download, with no limit on
 /// how many ran at once). While off, `pkg env` registers no completion and
-/// `pkg42 complete` answers nothing, also for shells opened before.
+/// `pkg complete` answers nothing, also for shells opened before.
 pub const ENABLED: bool = false;
 
 pub fn run(sys: &Sys, words: &[String]) -> Result<()> {
@@ -163,7 +163,7 @@ fn write_names(index: &Path, names: &Path) -> Result<()> {
 /// Completion must not wait for a download; the next one will have it.
 fn fetch_index_later() {
     let _ = Command::new("/proc/self/exe")
-        .arg0("pkg42")
+        .arg0(crate::own::COMMAND)
         .args(["search", "--index-only"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -1,9 +1,13 @@
 [package]
 name = "pkg42"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Rootless, flake-based package manager on the snix Nix evaluator, built for 42 workstations"
+
+[[bin]]
+name = "pkg"
+path = "src/main.rs"
 
 [dependencies]
 snix-eval = { path = "vendor/snix-eval", default-features = false, features = ["impure"] }

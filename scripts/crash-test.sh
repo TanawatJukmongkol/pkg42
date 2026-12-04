@@ -2,7 +2,7 @@
 # Kills pkg42 with SIGKILL at awkward moments (42 sessions end that way) and
 # checks that it recovers. Uses throw-away directories; needs the network.
 set -u
-PKG42=$(realpath "${1:-$HOME/goinfre/.pkg42-build/target/release/pkg42}")
+PKG42=$(realpath "${1:-$HOME/goinfre/.pkg42-build/target/release/pkg}")
 ID=pkg42-crash-test-$$
 W=$(mktemp -d)
 export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data

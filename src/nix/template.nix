@@ -2,7 +2,7 @@
   description = "pkg42 profile";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
-  # pkg42 itself; `pkg42 update pkg42` upgrades it. # @self
+  # pkg42 itself; `pkg update pkg42` upgrades it. # @self
   inputs.pkg42.url = "@url@"; # @self
   inputs.pkg42.inputs.nixpkgs.follows = "nixpkgs"; # @self
 
@@ -14,7 +14,7 @@
       # For unfree packages use instead:
       # pkgs = import nixpkgs { inherit system; config.allowUnfree = true; };
 
-      # `pkg42 add` and `pkg42 remove` edit this list; nothing else is generated.
+      # `pkg add` and `pkg remove` edit this list; nothing else is generated.
       names = builtins.fromJSON (builtins.readFile ./packages.json);
       managed = builtins.listToAttrs (
         map (name: {
@@ -25,7 +25,7 @@
       );
     in
     {
-      # Every package here is installed by `pkg42 sync`.
+      # Every package here is installed by `pkg sync`.
       packages.${system} = managed // {
         inherit (inputs.pkg42.packages.${system}) pkg42; # @self
         # Your own derivations go here and are built locally without root:
@@ -40,7 +40,7 @@
         ++ [ attr acl util-linux libsodium libssh libffi ncurses ]
       );
 
-      # Variables for your shells; `pkg42 env` keeps them up to date.
+      # Variables for your shells; `pkg env` keeps them up to date.
       # env.${system} = { EDITOR = "nvim"; };
 
       # What programs find in /run/opengl-driver, if a package uses OpenGL or

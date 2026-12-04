@@ -55,6 +55,10 @@ impl Layer {
     pub fn driver(&self) -> PathBuf {
         self.0.join("driver")
     }
+    /// Appears as /run/opengl-driver-32.
+    pub fn driver32(&self) -> PathBuf {
+        self.0.join("driver32")
+    }
 }
 
 /// The layer for the active generation plus `extra` packages.
@@ -82,7 +86,7 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
     let key = Sha256::digest_display(format_args!(
         "{LAYOUT}|{:x}|{host:?}|{paths:?}|{:?}",
         Sha256::digest_bytes(LOADER),
-        (&m.loader, &m.drivers)
+        (&m.loader, &m.drivers, &m.drivers32)
     ));
     let dest = l.views().join(format!("{key:.32x}"));
     if dest.is_dir() {
@@ -98,6 +102,10 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
     if !m.drivers.is_empty() {
         let tree = merge(l, &m.drivers, &|_| true, &str::is_empty)?;
         gens::write_tree(&tree, &dir.join("driver"))?;
+    }
+    if !m.drivers32.is_empty() {
+        let tree = merge(l, &m.drivers32, &|_| true, &str::is_empty)?;
+        gens::write_tree(&tree, &dir.join("driver32"))?;
     }
     match fs::rename(&dir, &dest) {
         // Another process was faster.

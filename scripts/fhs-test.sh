@@ -103,6 +103,13 @@ ok "EGL works" v 'eglinfo -B 2>&1 | tee egl | grep -i "opengl.*renderer"'
 ok "with Nix's Mesa only" v 'LD_DEBUG=files eglinfo -B 2>&1 | grep "calling init" >maps; ! grep " /lib/\| /usr/lib/" maps'
 ok "the rest of /run is there" v "[ \$(ls /run | wc -l) -ge $(ls /run | wc -l) ] && touch /run/user/$(id -u)/$ID && rm /run/user/$(id -u)/$ID"
 ok "host OpenGL programs use the host's" v '! type -P /usr/bin/glxinfo || /usr/bin/glxinfo -B | grep -i "opengl.*mesa"'
+ok "no 32-bit drivers for 64-bit programs" v '! ls /run/opengl-driver-32'
+# Through packages.json: `add` only takes names from the search index.
+sed -i 's/^\[/[ "pkgsi686Linux.mesa-demos",/' "$PKG42_CONFIG/packages.json"
+ok "add a 32-bit program that uses OpenGL" "$PKG42" sync
+ok "32-bit drivers" v 'ls /run/opengl-driver-32/lib/dri/swrast_dri.so /run/opengl-driver-32/share/vulkan/icd.d/lvp_icd.i686.json'
+ok "32-bit EGL works" v 'e=$(for f in /nix/store/*-mesa-demos-*/bin/eglinfo; do od -An -tx1 -j4 -N1 "$f" | grep -q 01 && echo "$f"; done | head -1); [ -n "$e" ] && "$e" -B 2>&1 | grep -i "opengl.*renderer"'
+ok "64-bit drivers stay" v 'eglinfo -B 2>&1 | grep -i "opengl.*renderer"'
 echo "# two halves of the store"
 T=$PKG42_CACHE/nix/store; K=$PKG42_ROOT/nix/store
 before=$(ls "$K" | wc -l)

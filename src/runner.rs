@@ -271,9 +271,9 @@ fn mkdir(p: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", p.display()))
 }
 
-/// The host's /run plus opengl-driver. Entries are bound one by one, because
-/// they have to stay writable.
-fn run_with(driver: &Path, host: &Path, to: &Path) -> Result<()> {
+/// The host's /run plus opengl-driver(-32). Entries are bound one by one,
+/// because they have to stay writable.
+fn run_with(drivers: &[(&str, PathBuf)], host: &Path, to: &Path) -> Result<()> {
     let flags = libc::MS_NOSUID | libc::MS_NODEV;
     mount(Path::new("tmpfs"), to, "tmpfs", flags, b"mode=0755")?;
     for e in fs::read_dir(host)? {
@@ -291,10 +291,12 @@ fn run_with(driver: &Path, host: &Path, to: &Path) -> Result<()> {
             let _ = bind(&e.path(), &dest);
         }
     }
-    let dest = to.join("opengl-driver");
-    if !dest.exists() {
-        mkdir(&dest)?;
-        bind(driver, &dest)?;
+    for (name, driver) in drivers {
+        let dest = to.join(name);
+        if driver.is_dir() && !dest.exists() {
+            mkdir(&dest)?;
+            bind(driver, &dest)?;
+        }
     }
     Ok(())
 }
@@ -366,9 +368,12 @@ fn enter(layer: &Layer, nix: &Path, stores: &[PathBuf], fakeroot: bool) -> Resul
     if layer_etc.is_dir() {
         overlay(&[host(Path::new(etc)), layer_etc], &at(etc))?;
     }
-    let driver = host(&layer.driver());
-    if driver.is_dir() {
-        run_with(&driver, &host(Path::new("/run")), &at("/run"))?;
+    let drivers = [
+        ("opengl-driver", host(&layer.driver())),
+        ("opengl-driver-32", host(&layer.driver32())),
+    ];
+    if drivers.iter().any(|(_, d)| d.is_dir()) {
+        run_with(&drivers, &host(Path::new("/run")), &at("/run"))?;
     }
     read_only(newroot)?;
 

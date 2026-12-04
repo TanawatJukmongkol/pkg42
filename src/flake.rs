@@ -29,6 +29,9 @@ pub struct Package {
     /// From `drivers`: OpenGL and Vulkan for packages that use them.
     #[serde(default)]
     pub driver: bool,
+    /// From `drivers32`: the same for 32-bit programs.
+    #[serde(default)]
+    pub driver32: bool,
     /// The `env` output; such an entry has no outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vars: Option<BTreeMap<String, String>>,

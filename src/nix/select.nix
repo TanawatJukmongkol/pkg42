@@ -48,7 +48,8 @@ in
 
   # Everything under packages.<system>, the profile, and loader.<system>, the
   # libraries for programs that were not built by Nix. drivers.<system> is what
-  # appears in /run/opengl-driver, if anything uses OpenGL or Vulkan.
+  # appears in /run/opengl-driver, if anything uses OpenGL or Vulkan;
+  # drivers32.<system> appears in /run/opengl-driver-32, if anything 32-bit does.
   # env.<system> are variables for shells.
   all =
     flake: system:
@@ -58,11 +59,18 @@ in
       vars = flake.outputs.env.${system} or { };
       mesa = flake.inputs.nixpkgs.legacyPackages.${system}.mesa or null;
       ds = flake.outputs.drivers.${system} or (if mesa == null then [ ] else [ mesa ]);
+      mesa32 =
+        if system == "x86_64-linux" then
+          flake.inputs.nixpkgs.legacyPackages.${system}.pkgsi686Linux.mesa or null
+        else
+          null;
+      ds32 = flake.outputs.drivers32.${system} or (if mesa32 == null then [ ] else [ mesa32 ]);
       out = d: { install = [ (d.outputName or "out") ]; };
     in
     map (n: describe n ps.${n}) (builtins.attrNames ps)
     ++ map (d: describe "loader" d // out d // { loader = true; }) ls
     ++ map (d: describe "drivers" d // out d // { driver = true; }) ds
+    ++ map (d: describe "drivers32" d // out d // { driver32 = true; }) ds32
     ++ (
       if vars == { } then
         [ ]

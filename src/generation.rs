@@ -28,6 +28,9 @@ pub struct Manifest {
     /// Graphics drivers, if a package uses them.
     #[serde(default)]
     pub drivers: Vec<String>,
+    /// 32-bit graphics drivers, if a 32-bit package uses them.
+    #[serde(default)]
+    pub drivers32: Vec<String>,
     /// Variables for shells.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -36,27 +39,32 @@ pub struct Manifest {
 impl Manifest {
     /// Everything that must stay in the store.
     pub fn roots(&self) -> impl Iterator<Item = &String> {
-        self.paths.iter().chain(&self.loader).chain(&self.drivers)
+        self.paths
+            .iter()
+            .chain(&self.loader)
+            .chain(&self.drivers)
+            .chain(&self.drivers32)
     }
     pub fn of(packages: &[Package]) -> Self {
-        let paths = |loader: bool, driver: bool| {
+        let paths = |loader: bool, driver: bool, driver32: bool| {
             let mut seen = BTreeSet::new();
             packages
                 .iter()
-                .filter(|p| (p.loader, p.driver) == (loader, driver))
+                .filter(|p| (p.loader, p.driver, p.driver32) == (loader, driver, driver32))
                 .flat_map(Package::installed)
                 .filter(|p| seen.insert(p.clone()))
                 .collect()
         };
         Self {
-            paths: paths(false, false),
+            paths: paths(false, false, false),
             names: packages
                 .iter()
-                .filter(|p| !p.loader && !p.driver && p.vars.is_none())
+                .filter(|p| !p.loader && !p.driver && !p.driver32 && p.vars.is_none())
                 .map(|p| p.name.clone())
                 .collect(),
-            loader: paths(true, false),
-            drivers: paths(false, true),
+            loader: paths(true, false, false),
+            drivers: paths(false, true, false),
+            drivers32: paths(false, false, true),
             env: packages
                 .iter()
                 .filter_map(|p| p.vars.clone())

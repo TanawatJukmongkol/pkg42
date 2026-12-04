@@ -111,7 +111,7 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
         ["profile", "wipe-history", ..] => Ok(()),
         _ => bail!(
             "this `nix` is pkg42's and only serves `nix print-dev-env` (direnv's `use flake`).\n\
-             For the rest: pkg42 develop, pkg42 run, pkg42 build"
+             For the rest: pkg develop, pkg run, pkg build"
         ),
     }
 }

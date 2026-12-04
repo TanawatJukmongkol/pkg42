@@ -37,8 +37,16 @@ const COMMANDS: [(&str, &str); 22] = [
 ];
 /// Enough for any prefix worth completing.
 const LIMIT: usize = 2000;
+/// Off until it has guardrails: it was suspected of freezing a workstation (a
+/// missing index made every Tab spawn a background download, with no limit on
+/// how many ran at once). While off, `pkg env` registers no completion and
+/// `pkg42 complete` answers nothing, also for shells opened before.
+pub const ENABLED: bool = false;
 
 pub fn run(sys: &Sys, words: &[String]) -> Result<()> {
+    if !ENABLED {
+        return Ok(());
+    }
     let out = candidates(sys, words);
     let mut o = std::io::stdout().lock();
     for c in out {

@@ -48,7 +48,7 @@ pub fn entry(l: &Layout, args: &[OsString]) -> Option<Result<()>> {
     }
 }
 
-/// Is /nix already ours (we run inside `pkg42 shell` or a shim)? The store in it
+/// Is /nix already ours (we run inside `pkg shell` or a shim)? The store in it
 /// may be an overlay.
 fn inside(l: &Layout) -> bool {
     match (fs::metadata("/nix"), fs::metadata(l.nix())) {
@@ -86,7 +86,7 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
     };
     if !l.store().is_dir() {
         bail!(
-            "the store at {} is missing (wiped?): run `pkg42 sync`",
+            "the store at {} is missing (wiped?): run `pkg sync`",
             l.store().display()
         );
     }
@@ -157,7 +157,7 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
 /// Entry point for shims.
 pub fn shim(l: &Layout, name: &str, args: Vec<OsString>) -> Result<()> {
     if fs::metadata(l.profiles().join("current")).is_err() {
-        bail!("{name}: the store is missing (sgoinfre wiped or unreachable): run `pkg42 sync`");
+        bail!("{name}: the store is missing (sgoinfre wiped or unreachable): run `pkg sync`");
     }
     let mut prog = format!("{BIN}/{name}");
     if inside(l) && !Path::new(&prog).exists() {
@@ -185,7 +185,7 @@ fn unshare(uid: libc::uid_t) -> Result<()> {
         let (me, gid) = (libc::geteuid(), libc::getegid());
         check(
             libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS),
-            || "creating namespaces (see `pkg42 doctor`)".into(),
+            || "creating namespaces (see `pkg doctor`)".into(),
         )?;
         fs::write("/proc/self/setgroups", "deny")?;
         fs::write("/proc/self/uid_map", format!("{uid} {me} 1"))?;

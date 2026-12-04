@@ -38,14 +38,18 @@ ok "PATH does not grow" in_zsh 'a=$PATH; for i in 1 2 3; do p; done; t "[[ \$a =
 ok "a prompt takes less than 20 ms" in_zsh 'zmodload zsh/datetime; a=$EPOCHREALTIME; for i in {1..50}; do p; done; b=$(( (EPOCHREALTIME - a) * 20 )); print $b ms; t "(( $b < 20 ))"'
 
 echo "# completion"
-mkdir -p "$PKG42_CACHE/index"; printf 'hello\nhello-wayland\nhtop\npython3Packages.requests\n' >"$PKG42_CACHE/index/nixos-26.05.names"
-ok "zsh: commands" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c1; }; words=(pkg42 re); CURRENT=2; _pkg42; t "grep -q remove c1"; t "grep -q reload c1"'
-ok "zsh: add" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c2; }; words=(pkg42 add hel); CURRENT=3; _pkg42; t "grep -q hello-wayland c2"; t "! grep -q htop c2"'
-ok "zsh: remove" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c3; }; words=(pkg42 remove ""); CURRENT=3; _pkg42; t "grep -q hello c3"; t "! grep -q wayland c3"'
-ok "zsh: no space after nixpkgs#" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c4; }; words=(pkg42 shell ""); CURRENT=3; _pkg42; t "grep -q -- \"-S  -a n :: nixpkgs#\" c4"'
-ok "zsh: registered at the first prompt" sh -c "cd $W && zsh -fic 'autoload -Uz compinit; eval \"\$(\$HOOK_PKG42 env zsh)\"; compinit -u -D; _pkg42_hook; [[ \$_comps[pkg42] = _pkg42 ]]'"
-ok "bash" in_bash 'COMP_WORDS=(pkg42 add ht); COMP_CWORD=2; _pkg42_complete; t "[ \"${COMPREPLY[*]}\" = htop ]"'
-ok "fish" sh -c "type fish >/dev/null 2>&1 || exit 0; fish -N -c '$PKG42 env fish | source; complete -C \"pkg42 add hel\"' | grep -q hello-wayland"
+if ! "$PKG42" env bash | grep -q _pkg42_complete; then
+  echo "  skipped: completion is disabled (complete::ENABLED)"
+else
+  mkdir -p "$PKG42_CACHE/index"; printf 'hello\nhello-wayland\nhtop\npython3Packages.requests\n' >"$PKG42_CACHE/index/nixos-26.05.names"
+  ok "zsh: commands" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c1; }; words=(pkg42 re); CURRENT=2; _pkg42; t "grep -q remove c1"; t "grep -q reload c1"'
+  ok "zsh: add" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c2; }; words=(pkg42 add hel); CURRENT=3; _pkg42; t "grep -q hello-wayland c2"; t "! grep -q htop c2"'
+  ok "zsh: remove" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c3; }; words=(pkg42 remove ""); CURRENT=3; _pkg42; t "grep -q hello c3"; t "! grep -q wayland c3"'
+  ok "zsh: no space after nixpkgs#" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c4; }; words=(pkg42 shell ""); CURRENT=3; _pkg42; t "grep -q -- \"-S  -a n :: nixpkgs#\" c4"'
+  ok "zsh: registered at the first prompt" sh -c "cd $W && zsh -fic 'autoload -Uz compinit; eval \"\$(\$HOOK_PKG42 env zsh)\"; compinit -u -D; _pkg42_hook; [[ \$_comps[pkg42] = _pkg42 ]]'"
+  ok "bash" in_bash 'COMP_WORDS=(pkg42 add ht); COMP_CWORD=2; _pkg42_complete; t "[ \"${COMPREPLY[*]}\" = htop ]"'
+  ok "fish" sh -c "type fish >/dev/null 2>&1 || exit 0; fish -N -c '$PKG42 env fish | source; complete -C \"pkg42 add hel\"' | grep -q hello-wayland"
+fi
 
 echo "# projects"
 mkdir -p "$W/proj/sub"; cat >"$W/proj/flake.nix" <<'N'
@@ -59,7 +63,7 @@ mkdir -p "$W/proj/sub"; cat >"$W/proj/flake.nix" <<'N'
   }; }
 N
 cp "$PKG42_CONFIG/flake.lock" "$W/proj/flake.lock"
-ok "is not trusted at first" in_zsh 'cd proj 2>msg; p; t "grep -q \"pkg42 allow\" msg ../msg"; t "[[ -z \$GREETING ]]"'
+ok "is not trusted at first" in_zsh 'cd proj 2>msg; p; t "grep -q \"pkg allow\" msg ../msg"; t "[[ -z \$GREETING ]]"'
 ok "allow" in_zsh 'cd proj; pkg42 allow; p; t "[[ \$GREETING = \"hi there\" ]]"; t "tree --version"; t "[[ \$HOOKED = $W/proj ]]"; t "[[ \$path[(r)$W/proj/scripts] = $W/proj/scripts ]]"'
 ok "packages on goinfre only" sh -c "ls -d $PKG42_CACHE/nix/store/*-tree-* && ! ls -d $PKG42_ROOT/nix/store/*-tree-*"
 ok "loads on cd, also below" in_zsh 'cd proj/sub; t "[[ \$GREETING = \"hi there\" ]]"; t "whence -p tree | grep -q $PKG42_CACHE/env"'

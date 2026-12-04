@@ -160,13 +160,16 @@ pub fn hook(l: &Layout, arg: Option<&String>) -> Result<()> {
         None => std::env::var("SHELL").unwrap_or_default(),
     };
     let shell = Shell::parse(&name)
-        .with_context(|| format!("'{name}' is not zsh, bash or fish: pkg42 env SHELL"))?;
+        .with_context(|| format!("'{name}' is not zsh, bash or fish: pkg env SHELL"))?;
     let own = l.shims().join("pkg42");
     let exe = match own.exists() {
         true => own,
         false => std::env::current_exe()?,
     };
-    print!("{}", shell.hook(&exe.to_string_lossy()));
+    print!(
+        "{}",
+        shell.hook(&exe.to_string_lossy(), crate::complete::ENABLED)
+    );
     Ok(())
 }
 
@@ -212,7 +215,7 @@ pub fn export(sys: &Rc<Sys>, shell: &str) -> Result<()> {
     if let Some(dir) = std::env::current_dir().ok().and_then(|d| find(l, &d)) {
         let flake = dir.join("flake.nix");
         if !permission(l, &dir)?.exists() {
-            w.told = format!("{} is not trusted: `pkg42 allow`", flake.display());
+            w.told = format!("{} is not trusted: `pkg allow`", flake.display());
             // Most flakes are none of our business.
             if !fs::read_to_string(&flake).is_ok_and(|s| s.contains("devShell")) {
                 w.told.clear();
@@ -266,7 +269,7 @@ fn load(sys: &Rc<Sys>, dir: &Path) -> Result<(String, Option<DevEnv>)> {
         return Ok((k, Some(e).filter(|e| !e.out.is_empty())));
     }
     if let Ok(e) = fs::read_to_string(failure(l, dir)) {
-        bail!("{e}\n(`pkg42 reload` tries again)");
+        bail!("{e}\n(`pkg reload` tries again)");
     }
     eprintln!("pkg42: loading {}", dir.join("flake.nix").display());
     let r = make(sys, dir);
@@ -274,7 +277,7 @@ fn load(sys: &Rc<Sys>, dir: &Path) -> Result<(String, Option<DevEnv>)> {
         mkdirs(&envs(l))?;
         write_atomic(&failure(l, dir), format!("{e:#}").as_bytes())?;
         // Worded as it will be at the next prompt.
-        bail!("{e:#}\n(`pkg42 reload` tries again)");
+        bail!("{e:#}\n(`pkg reload` tries again)");
     }
     let e = r?;
     // The lock file may be new.
@@ -420,7 +423,11 @@ fn describe(sys: &Sys, out: &str, mut env: Vars, common: &BTreeSet<&str>) -> Res
                     .iter()
                     .any(|d| Path::new(d).join(n).exists())
             };
-            if name.starts_with('.') || name == "pkg42" || (common.contains(p) && host_has(&name)) {
+            if name.starts_with('.')
+                || name == "pkg42"
+                || name == "pkg"
+                || (common.contains(p) && host_has(&name))
+            {
                 continue;
             }
             let at = format!("{entry}/{name}");
@@ -471,8 +478,8 @@ pub fn started_as(l: &Layout) -> Option<String> {
 }
 
 pub fn shim(l: &Layout, key: &str, name: &str, args: Vec<OsString>) -> Result<()> {
-    let e = read(l, key)
-        .with_context(|| format!("{name}: this environment is gone: `pkg42 reload`"))?;
+    let e =
+        read(l, key).with_context(|| format!("{name}: this environment is gone: `pkg reload`"))?;
     let at = e
         .bins
         .get(name)

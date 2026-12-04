@@ -258,6 +258,8 @@ fn shims(dir: &Path, names: &BTreeSet<String>) -> Result<()> {
     // For direnv's `use flake`, if the profile has no Nix of its own.
     let mut names = names.clone();
     names.insert("nix".into());
+    // The command's short name; `pkg42` stays as the long one.
+    names.insert("pkg".into());
     // The copy in home, if pkg42 is installed by itself.
     let own = dir.join("pkg42");
     let exe = match own.exists() {

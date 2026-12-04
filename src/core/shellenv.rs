@@ -164,20 +164,51 @@ impl Shell {
         s
     }
 
-    /// Code for the shell's startup file. `exe` is the command to run.
-    pub fn hook(self, exe: &str) -> String {
+    /// Code for the shell's startup file. `exe` is the command to run; Tab
+    /// completion is registered only with `completion`.
+    pub fn hook(self, exe: &str, completion: bool) -> String {
         let q = self.quote(exe);
         let run = format!("{q} export {}", self.name());
+        let hook = self.prompt_hook(&q, &run);
+        let complete = if completion {
+            self.completion(&q)
+        } else {
+            String::new()
+        };
+        format!("{hook}{complete}{}", "_pkg42_hook\n")
+    }
+
+    fn prompt_hook(self, q: &str, run: &str) -> String {
         match self {
             Self::Zsh => format!(
                 "_pkg42_hook() {{\n\
                  \x20 [[ -x {q} ]] && eval \"$({run})\"\n\
                  \x20 # compinit runs after this file, so completion is set up at the first prompt.\n\
-                 \x20 if (( ! ${{+_pkg42_compdef}} && $+functions[compdef] )); then\n\
-                 \x20   compdef _pkg42 pkg42; _pkg42_compdef=1\n\
+                 \x20 if (( ! ${{+_pkg42_compdef}} && $+functions[compdef] && $+functions[_pkg42] )); then\n\
+                 \x20   compdef _pkg42 pkg pkg42; _pkg42_compdef=1\n\
                  \x20 fi\n\
                  }}\n\
-                 _pkg42() {{\n\
+                 autoload -Uz add-zsh-hook\n\
+                 add-zsh-hook precmd _pkg42_hook\n\
+                 add-zsh-hook chpwd _pkg42_hook\n"
+            ),
+            Self::Bash => format!(
+                "_pkg42_hook() {{ local s=$?; [ -x {q} ] && eval \"$({run})\"; return $s; }}\n\
+                 case \";${{PROMPT_COMMAND[*]-}};\" in *_pkg42_hook*) ;;\n\
+                 *) PROMPT_COMMAND=\"_pkg42_hook${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}\" ;; esac\n"
+            ),
+            Self::Fish => format!(
+                "function _pkg42_hook --on-event fish_prompt --on-variable PWD\n\
+                 test -x {q}; and {run} | source\n\
+                 end\n"
+            ),
+        }
+    }
+
+    fn completion(self, q: &str) -> String {
+        match self {
+            Self::Zsh => format!(
+                "_pkg42() {{\n\
                  \x20 local -a w d n; local l\n\
                  \x20 for l in \"${{(@f)$({q} complete -- \"${{(@)words[2,CURRENT]}}\" 2>/dev/null)}}\"; do\n\
                  \x20   [[ -z $l ]] && continue\n\
@@ -186,32 +217,20 @@ impl Shell {
                  \x20 done\n\
                  \x20 (( $#w )) && compadd -l -d d -a w\n\
                  \x20 (( $#n )) && compadd -S '' -a n\n\
-                 }}\n\
-                 autoload -Uz add-zsh-hook\n\
-                 add-zsh-hook precmd _pkg42_hook\n\
-                 add-zsh-hook chpwd _pkg42_hook\n\
-                 _pkg42_hook\n"
+                 }}\n"
             ),
             Self::Bash => format!(
-                "_pkg42_hook() {{ local s=$?; [ -x {q} ] && eval \"$({run})\"; return $s; }}\n\
-                 case \";${{PROMPT_COMMAND[*]-}};\" in *_pkg42_hook*) ;;\n\
-                 *) PROMPT_COMMAND=\"_pkg42_hook${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}\" ;; esac\n\
-                 _pkg42_complete() {{\n\
+                "_pkg42_complete() {{\n\
                  \x20 local IFS=$'\\n' l; COMPREPLY=()\n\
                  \x20 for l in $({q} complete -- \"${{COMP_WORDS[@]:1:COMP_CWORD}}\" 2>/dev/null); do\n\
                  \x20   COMPREPLY+=(\"${{l%%$'\\t'*}}\")\n\
                  \x20 done\n\
                  \x20 if [[ ${{#COMPREPLY[@]}} = 1 && ${{COMPREPLY[0]}} == *[#/] ]]; then compopt -o nospace; fi\n\
                  }}\n\
-                 complete -F _pkg42_complete pkg42\n\
-                 _pkg42_hook\n"
+                 complete -F _pkg42_complete pkg pkg42\n"
             ),
             Self::Fish => format!(
-                "function _pkg42_hook --on-event fish_prompt --on-variable PWD\n\
-                 test -x {q}; and {run} | source\n\
-                 end\n\
-                 complete -c pkg42 -f -a '({q} complete -- (commandline -opc)[2..-1] (commandline -ct))'\n\
-                 _pkg42_hook\n"
+                "complete -c pkg -c pkg42 -f -a '({q} complete -- (commandline -opc)[2..-1] (commandline -ct))'\n"
             ),
         }
     }

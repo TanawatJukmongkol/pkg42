@@ -213,7 +213,7 @@ fn with_block(text: &str, shims: &Path) -> Option<String> {
     let block = format!(
         "{BEGIN}\n\
          # The desktop cannot see pkg42's view: it finds the commands of packages\n\
-         # through their shims. `pkg42 sync` writes this block; edit outside it.\n\
+         # through their shims. `pkg sync` writes this block; edit outside it.\n\
          case \":$PATH:\" in *':{dir}:'*) ;; *) PATH='{dir}':$PATH; export PATH ;; esac\n\
          {END}\n"
     );

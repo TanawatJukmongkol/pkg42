@@ -52,7 +52,7 @@ fn main() {
             .expect("spawning a thread")
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")))
-    } else if name != "pkg42" && layout.shims().join(&name).is_symlink() {
+    } else if !matches!(name.as_str(), "pkg42" | "pkg") && layout.shims().join(&name).is_symlink() {
         runner::shim(&layout, &name, args)
     } else if let Some(r) = runner::entry(&layout, &args) {
         // Namespaces can only be made while there is one thread.

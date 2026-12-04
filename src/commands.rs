@@ -29,7 +29,8 @@ use std::process::Command;
 use std::rc::Rc;
 
 const HELP: &str = "\
-pkg42 - rootless flake package manager for 42 workstations
+pkg - pkg42, rootless flake package manager for 42 workstations
+(`pkg42` is the same command)
 
   init [REF]               create ~/.config/pkg42/flake.nix; REF is a flake that
                            provides pkg42, which then installs itself
@@ -126,7 +127,7 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
             println!("pkg42 {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        c => bail!("unknown command '{c}' (see pkg42 help)"),
+        c => bail!("unknown command '{c}' (see pkg help)"),
     }
 }
 
@@ -168,14 +169,14 @@ fn init(sys: &Sys, own: Option<&String>) -> Result<()> {
         write_atomic(&p, b"[]\n")?;
     }
     println!("created {}", f.display());
-    println!("next: pkg42 sync, pkg42 add ripgrep");
+    println!("next: pkg sync, pkg add ripgrep");
     Ok(())
 }
 
 fn read_packages(sys: &Sys) -> Result<Vec<String>> {
     let p = sys.layout.config.join("packages.json");
-    let s = fs::read(&p)
-        .with_context(|| format!("reading {} (run `pkg42 init` first)", p.display()))?;
+    let s =
+        fs::read(&p).with_context(|| format!("reading {} (run `pkg init` first)", p.display()))?;
     serde_json::from_slice(&s).with_context(|| format!("{} must be a list of names", p.display()))
 }
 
@@ -316,7 +317,7 @@ fn obtain(
 fn config_ref(sys: &Sys) -> Result<FlakeRef> {
     if !sys.layout.config.join("flake.nix").exists() {
         bail!(
-            "no {} (run `pkg42 init` first)",
+            "no {} (run `pkg init` first)",
             sys.layout.config.join("flake.nix").display()
         );
     }
@@ -430,7 +431,7 @@ fn list(sys: &Sys, names_only: bool) -> Result<()> {
                 let own: u64 = c.iter().filter(|p| users[p] == 1).map(size).sum();
                 println!("{name:width$}  {:>10}  {:>10}", human(all), human(own));
             }
-            None => println!("{name:width$}  {:>10}", "missing: run `pkg42 sync`"),
+            None => println!("{name:width$}  {:>10}", "missing: run `pkg sync`"),
         }
     }
     let total: u64 = users.keys().map(|p| size(p)).sum();
@@ -847,7 +848,7 @@ fn doctor(sys: &Sys) -> Result<()> {
             if missing == 0 {
                 Ok(format!("generation {n} complete"))
             } else {
-                Err(format!("{missing} packages missing: run `pkg42 sync`"))
+                Err(format!("{missing} packages missing: run `pkg sync`"))
             },
         );
     }

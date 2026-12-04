@@ -10,13 +10,15 @@ Licensed under GPL-3.0-only (see `LICENSE`).
 
     make install      # builds pkg42 with cargo, which then builds and installs itself
     echo 'eval "$(~/.local/share/pkg42/bin/pkg42 env)"' >> ~/.zshrc   # shell hook
-    pkg42 doctor
+    pkg doctor
 
-pkg42 is a package of its own profile. `make install` mirrors the last commit to
-`~/.local/share/pkg42.git` in home, because goinfre stays on one workstation, and
-makes that flake the input `pkg42` of your profile. Run it again to upgrade to a
-newer commit; `pkg42 rollback` undoes it. If you publish the repository, put its
-URL into `flake.nix` and use `pkg42 update pkg42`.
+The command is `pkg`; `pkg42` is the same command under its long name.
+
+pkg42 is a package of its own profile. `make install` makes this repository's
+GitHub remote (`origin`) the input `pkg42` of your profile, so you get what is
+pushed there: push first, then run it again, or `pkg update pkg42`, to upgrade;
+`pkg rollback` undoes it. Without a GitHub remote it mirrors the last commit to
+`~/.local/share/pkg42.git` in home instead.
 
 The binary is static, since it has to start before there is a `/nix`. A copy stays
 in home, so that it can repair a wiped store. The copy then goes back into the
@@ -24,15 +26,15 @@ store under its recorded hash, and nothing has to be compiled again.
 
 ## Use
 
-    pkg42 search ripgrep
-    pkg42 list                    # with sizes: everything it needs, and what only it needs
-    pkg42 add ripgrep jq          pkg42 remove jq
-    pkg42 run nixpkgs#cowsay -- hi
-    pkg42 shell nixpkgs#gdb nixpkgs#valgrind
-    pkg42 build .#thing           # any flake; builds locally if not cached
-    pkg42 update                  pkg42 rollback
-    pkg42 gc --keep 3
-    pkg42 sync                    # after a sgoinfre wipe, or on a new workstation
+    pkg search ripgrep
+    pkg list                    # with sizes: everything it needs, and what only it needs
+    pkg add ripgrep jq          pkg remove jq
+    pkg run nixpkgs#cowsay -- hi
+    pkg shell nixpkgs#gdb nixpkgs#valgrind
+    pkg build .#thing           # any flake; builds locally if not cached
+    pkg update                  pkg rollback
+    pkg gc --keep 3
+    pkg sync                    # after a sgoinfre wipe, or on a new workstation
 
 Your profile is the flake in `~/.config/pkg42`. Everything under
 `packages.x86_64-linux` is installed. `add` and `remove` only edit
@@ -40,25 +42,25 @@ Your profile is the flake in `~/.config/pkg42`. Everything under
 
 ## The shell's environment
 
-`pkg42 env` prints a hook for zsh, bash or fish that works like direnv's: before
+`pkg env` prints a hook for zsh, bash or fish that works like direnv's: before
 every prompt it applies what has changed. It takes about a millisecond and does
 not need sgoinfre.
 
 * Installed commands appear in open shells, and removed ones go.
 * `env.x86_64-linux = { EDITOR = "nvim"; }` in your `flake.nix` sets variables.
-* In a project with a `devShell` in its `flake.nix`, `pkg42 allow` loads that shell
+* In a project with a `devShell` in its `flake.nix`, `pkg allow` loads that shell
   in this directory and below, and leaving undoes it. This runs the project's
-  `shellHook`, so a changed `flake.nix` has to be allowed again. `pkg42 reload`
-  makes the shell again, `pkg42 deny` stops it, and `pkg42 develop` enters it
+  `shellHook`, so a changed `flake.nix` has to be allowed again. `pkg reload`
+  makes the shell again, `pkg deny` stops it, and `pkg develop` enters it
   without the hook.
 * direnv's `use flake` works too: pkg42 puts a `nix` command among its shims that
   answers `nix print-dev-env` with the same environment, so an `.envrc` such as
-  `use flake ./tools` loads after `direnv allow`, without `pkg42 allow`. It knows
+  `use flake ./tools` loads after `direnv allow`, without `pkg allow`. It knows
   only that (local flakes, the default devShell); a profile with real Nix in it
   takes the name back.
 
-It also completes commands on Tab: package names for `add` (from the index that
-`search` downloads), installed ones for `remove`, generations for `rollback`.
+Tab completion (package names for `add`, installed ones for `remove`,
+generations for `rollback`) is turned off for now, until it has guardrails.
 
 Your own changes survive: `PATH` is edited entry by entry, and variables you have
 changed by hand are left alone. Commands of a project run in the FHS view; plain
@@ -71,8 +73,8 @@ tools such as `ls` stay the host's. Other programs run outside it and do not see
 |---|---|---|
 | `~/.config/pkg42` (home) | `flake.nix`, `flake.lock`, `packages.json` | this is the source of truth: keep it in git |
 | `~/.local/share/pkg42` (home) | generations (text), shims (links), pkg42 itself | `make install` |
-| `~/.local/share/pkg42.git` (home) | mirror of this repository | `make install` |
-| `~/sgoinfre/pkg42` (NFS) | profiles and what they need to run | `pkg42 sync` downloads it again |
+| `~/.local/share/pkg42.git` (home) | mirror of this repository, only without a GitHub remote | `make install` |
+| `~/sgoinfre/pkg42` (NFS) | profiles and what they need to run | `pkg sync` downloads it again |
 | `~/goinfre/.pkg42-cache` (local) | temporary store, flake sources, build directories, logs, indexes, FHS layers | made again on demand |
 
 Compilers and other build inputs, and what `run`, `shell` and `build` use, go to
@@ -105,7 +107,7 @@ Override with `PKG42_CONFIG`, `PKG42_STATE`, `PKG42_ROOT`, `PKG42_CACHE`.
 
 ## A normal Linux system
 
-Installed commands and `pkg42 shell` run in a view of the host in which packages
+Installed commands and `pkg shell` run in a view of the host in which packages
 are where the FHS puts them. `/nix` holds only the store.
 
 | Path | Contents |
@@ -146,7 +148,7 @@ menu shows them. Launchers start the programs through the shims; icons are links
 into the store. pkg42 keeps a list of what it wrote there and never replaces or
 removes a file of yours.
 
-The desktop cannot see the view, so `pkg42 sync` also puts the shims in the
+The desktop cannot see the view, so `pkg sync` also puts the shims in the
 `PATH` of your session: it keeps a block between `# >>> pkg42 >>>` and
 `# <<< pkg42 <<<` in `~/.profile` (or `$PKG42_LOGIN`), which the desktop reads at
 login. Keyboard shortcuts, Alt+F2 and other programs then find installed commands
@@ -177,7 +179,7 @@ derivations get network access. Builds run on goinfre; results go to the store.
 
 * `__fakeroot = "1";` in a derivation maps its builder to uid 0. Only one uid is
   mapped, so `chown` to other users fails; use nixpkgs' `fakeroot` for that.
-* `pkg42 shell --fakeroot` and `run --fakeroot` do the same for commands.
+* `pkg shell --fakeroot` and `run --fakeroot` do the same for commands.
 * Extended attributes are hidden from builders (seccomp), because NFSv4 ACLs on
   sgoinfre break `cp -p`.
 

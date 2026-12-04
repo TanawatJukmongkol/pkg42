@@ -307,7 +307,7 @@ impl Store {
             nar::copy_canonical(&from, &None, tmp)?;
             let got = nar::summarise(tmp, &None, &BTreeSet::new())?.hash;
             if sri(&got) != info.nar_hash {
-                bail!("{} is damaged: run `pkg42 gc`", from.display());
+                bail!("{} is damaged: run `pkg gc`", from.display());
             }
             Ok(())
         })?;

@@ -42,6 +42,9 @@ pub struct Package {
     /// The `gc` output; such an entry has no outputs either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gc: Option<GcSettings>,
+    /// The `homeless` output: its outputs are the store paths it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homeless: Option<crate::homeless::Config>,
 }
 
 /// From the profile's `gc` output.
@@ -54,6 +57,16 @@ pub struct GcSettings {
 }
 
 impl Package {
+    /// A package of `packages.<system>`, not another output of the profile.
+    pub fn is_package(&self) -> bool {
+        !self.loader
+            && !self.driver
+            && !self.driver32
+            && self.vars.is_none()
+            && self.gc.is_none()
+            && self.homeless.is_none()
+    }
+
     /// Store paths a profile links.
     pub fn installed(&self) -> Vec<String> {
         let v: Vec<String> = self

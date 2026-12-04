@@ -89,6 +89,7 @@ tools such as `ls` stay the host's. Other programs run outside it and do not see
 |---|---|---|
 | `~/.config/pkg42` (home) | `flake.nix`, `flake.lock`, `packages.json` | this is the source of truth: keep it in git |
 | `~/.local/share/pkg42` (home) | generations (text), shims (links), pkg42 itself | `make install` |
+| `~/.local/share/pkg42/overlay` (home) | dotfiles of packages, with homeless-mgr | their settings are gone |
 | `~/.local/share/pkg42.git` (home) | mirror of this repository, only without a GitHub remote | `make install` |
 | `~/sgoinfre/pkg42` (NFS) | profiles and what they need to run | `pkg sync` downloads it again |
 | `~/goinfre/.pkg42-cache` (local) | temporary store, flake sources, build directories, logs, indexes, FHS layers | made again on demand |
@@ -186,6 +187,28 @@ get into programs built by Nix.
 
 Local builds do not use the view. They stay isolated, so that results match the
 binary cache.
+
+### Dotfiles (homeless-mgr)
+
+With homeless-mgr (a flake library, like Home Manager), the
+profile's `homeless.x86_64-linux` output puts read-only files under `/` and in
+home, and keeps each package's dotfiles in an overlay of its own instead of in
+home:
+
+    homeless.x86_64-linux = homeless.lib.mkHome {
+      root."/etc/foo.conf" = ./foo.conf;
+      files.".config/nvim" = ./nvim;
+      except = homeless.lib.launchers ++ [ "my-terminal" ];
+    };
+
+A redirected package sees your real home, but what it writes to dot entries
+(`~/.config`, `~/.foorc`, ...) goes to `~/.local/share/pkg42/overlay/<package>`;
+`Documents` and the rest stay real. Terminals, shells, editors and launchers
+(`except`) see the real home, and so does `pkg shell`. A package started inside
+a view gets its own home, so in such a view the shims come before
+`/usr/local/bin` in `PATH`. `pkg list` shows the overlays' sizes; `pkg gc`
+offers to delete those of packages that are no longer installed. See
+homeless-mgr's README for the details.
 
 ## Interrupted sessions
 

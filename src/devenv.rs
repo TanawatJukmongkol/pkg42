@@ -523,7 +523,7 @@ pub fn shim(l: &Layout, key: &str, name: &str, args: Vec<OsString>) -> Result<()
         .get(name)
         .with_context(|| format!("{name} is not in this environment"))?;
     let argv: Vec<OsString> = std::iter::once(at.into()).chain(args).collect();
-    runner::exec(l, &argv, &e.packages, false)
+    runner::exec(l, &argv, &e.packages, false, None)
 }
 
 /// Code for bash that enters the devShell of the flake in `dir`, as

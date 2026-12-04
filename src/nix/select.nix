@@ -25,6 +25,101 @@ let
         install = d.meta.outputsToInstall or [ (d.outputName or "out") ];
         main = d.meta.mainProgram or d.pname or (builtins.parseDrvName d.name).name;
       };
+
+  # The `homeless` output (homeless-mgr's mkHome, or the same by hand): files
+  # mounted read-only under / and in home, and which packages keep their
+  # dotfiles in an overlay of their own. Its store paths become outputs, so that
+  # they are realised and kept like packages.
+  homeless =
+    h:
+    let
+      fail = msg: throw "homeless: ${msg}";
+      comps = p: builtins.filter builtins.isString (builtins.split "/" p);
+      clean = p: builtins.all (c: c != "" && c != "." && c != "..") (comps p);
+      starts = pre: s: builtins.substring 0 (builtins.stringLength pre) s == pre;
+      tail = s: n: builtins.substring n (builtins.stringLength s) s;
+      # Where the view has mounts of its own, or the host has many.
+      denied = [ "nix" "home" "proc" "sys" "dev" "run" "tmp" "var" ];
+      rootKey =
+        k:
+        if !(starts "/" k) || k == "/" || !(clean (tail k 1)) then
+          fail "root.\"${k}\" must be a clean absolute path, such as \"/etc/foo.conf\""
+        else if builtins.elem (builtins.head (comps (tail k 1))) denied then
+          fail "root.\"${k}\": nothing can be put under /${builtins.head (comps (tail k 1))}"
+        else
+          k;
+      # pkg42's own directories stay real, and so does whatever holds them.
+      own = [ ".config/pkg42" ".local/share/pkg42" ];
+      fileKey =
+        k:
+        if starts "/" k || !(clean k) then
+          fail "files.\"${k}\" must be a clean path relative to home, such as \".config/nvim\""
+        else if builtins.any (d: k == d || starts "${d}/" k || starts "${k}/" d) own then
+          fail "files.\"${k}\": pkg42's own directories cannot be replaced"
+        else
+          k;
+      content =
+        where: v:
+        let
+          s =
+            if builtins.isAttrs v && v ? text && !(v ? outPath) then
+              builtins.toFile "homeless" v.text
+            else if builtins.isPath v || builtins.isString v || (builtins.isAttrs v && v ? outPath) then
+              "${v}"
+            else
+              fail "${where} must be a path, a package, a store path or { text = ...; }";
+        in
+        if starts "/nix/store/" (discard s) then
+          discard s
+        else
+          fail "${where} is not in the store: ${discard s}";
+      entries =
+        what: key: set:
+        builtins.listToAttrs (
+          map (k: {
+            name = key k;
+            value = content "${what}.\"${k}\"" set.${k};
+          }) (builtins.attrNames set)
+        );
+      names =
+        what: v:
+        if builtins.isList v && builtins.all builtins.isString v then
+          v
+        else
+          fail "${what} must be a list of package names";
+      root = entries "root" rootKey (h.root or { });
+      files = entries "files" fileKey (h.files or { });
+      r = h.redirect or "all";
+      redirect =
+        if r == "all" then
+          { all = true; only = [ ]; except = names "except" (h.except or [ ]); }
+        else
+          { all = false; only = names "redirect" r; except = [ ]; };
+      # /nix/store/<hash>-<name>, of a path that may be inside one.
+      top = p: "/nix/store/${builtins.head (comps (tail p 11))}";
+      paths = builtins.attrNames (
+        builtins.listToAttrs (
+          map (p: { name = top p; value = null; }) (builtins.attrValues root ++ builtins.attrValues files)
+        )
+      );
+      outputs = builtins.listToAttrs (
+        builtins.genList (i: { name = "p${toString i}"; value = builtins.elemAt paths i; }) (
+          builtins.length paths
+        )
+      );
+    in
+    if !(builtins.isAttrs h) then
+      fail "homeless.<system> must be an attribute set, such as homeless-mgr's mkHome { ... }"
+    else
+      {
+        attr = "homeless";
+        name = "homeless";
+        drvPath = "";
+        inherit outputs;
+        install = builtins.attrNames outputs;
+        main = "";
+        homeless = { inherit root files redirect; };
+      };
 in
 {
   # One attribute, tried under the usual flake output prefixes.
@@ -58,6 +153,7 @@ in
       ps = flake.outputs.packages.${system} or { };
       ls = flake.outputs.loader.${system} or [ ];
       vars = flake.outputs.env.${system} or { };
+      home = flake.outputs.homeless.${system} or null;
       gc = flake.outputs.gc or null;
       keep = gc.keep or 3;
       mesa = flake.inputs.nixpkgs.legacyPackages.${system}.mesa or null;
@@ -102,6 +198,7 @@ in
           }
         ]
     )
+    ++ (if home == null then [ ] else [ (homeless home) ])
     ++ (
       if vars == { } then
         [ ]

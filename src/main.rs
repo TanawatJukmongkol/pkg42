@@ -12,6 +12,7 @@ mod fetch;
 mod fhs;
 mod flake;
 mod generation;
+mod homeless;
 mod http;
 mod layout;
 mod nar;

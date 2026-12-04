@@ -1,6 +1,7 @@
 //! Profiles, generations and shims.
 use crate::core::profile::{self, Conflict, Kind, Tree};
 use crate::flake::{GcSettings, Package};
+use crate::homeless::Home;
 use crate::layout::Layout;
 use crate::nar;
 use crate::own;
@@ -37,6 +38,9 @@ pub struct Manifest {
     /// Garbage collection settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gc: Option<GcSettings>,
+    /// homeless-mgr: files and overlays in the view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homeless: Option<Home>,
 }
 
 impl Manifest {
@@ -47,6 +51,7 @@ impl Manifest {
             .chain(&self.loader)
             .chain(&self.drivers)
             .chain(&self.drivers32)
+            .chain(self.homeless.iter().flat_map(|h| &h.paths))
     }
     pub fn of(packages: &[Package]) -> Self {
         let paths = |loader: bool, driver: bool, driver32: bool| {
@@ -54,6 +59,7 @@ impl Manifest {
             packages
                 .iter()
                 .filter(|p| (p.loader, p.driver, p.driver32) == (loader, driver, driver32))
+                .filter(|p| p.homeless.is_none())
                 .flat_map(Package::installed)
                 .filter(|p| seen.insert(p.clone()))
                 .collect()
@@ -62,9 +68,7 @@ impl Manifest {
             paths: paths(false, false, false),
             names: packages
                 .iter()
-                .filter(|p| {
-                    !p.loader && !p.driver && !p.driver32 && p.vars.is_none() && p.gc.is_none()
-                })
+                .filter(|p| p.is_package())
                 .map(|p| p.name.clone())
                 .collect(),
             loader: paths(true, false, false),
@@ -76,6 +80,7 @@ impl Manifest {
                 .flatten()
                 .collect(),
             gc: packages.iter().find_map(|p| p.gc),
+            homeless: Home::of(packages),
         }
     }
 }

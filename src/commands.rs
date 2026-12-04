@@ -9,6 +9,7 @@ use crate::eval::known::Known;
 use crate::fhs;
 use crate::flake::{self, Package};
 use crate::generation::{self as gens, Manifest};
+use crate::homeless;
 use crate::http::decompress;
 use crate::layout::Layout;
 use crate::own;
@@ -547,6 +548,91 @@ fn list(sys: &Sys, names_only: bool) -> Result<()> {
         format!("{} packages", m.names.len()),
         human(total)
     );
+    list_overlays(l, &m);
+    Ok(())
+}
+
+/// What the overlays of packages (homeless) take up in home.
+fn list_overlays(l: &Layout, m: &Manifest) {
+    let dirs = homeless::list(l);
+    if dirs.is_empty() {
+        return;
+    }
+    let kept = m
+        .homeless
+        .as_ref()
+        .map(|h| h.installed())
+        .unwrap_or_default();
+    println!(
+        "\ndotfiles of packages, in {}:",
+        homeless::overlays(l).display()
+    );
+    let width = dirs.iter().map(|d| d.0.len()).max().unwrap_or(0);
+    let mut total = 0;
+    for (name, dir) in &dirs {
+        let size = gens::dir_size(dir);
+        total += size;
+        let note = if m.homeless.is_none() {
+            "  (homeless is off)"
+        } else if !kept.contains(name) {
+            "  (not installed: `pkg gc` deletes it)"
+        } else {
+            ""
+        };
+        println!("{name:width$}  {:>10}{note}", human(size));
+    }
+    println!("{:width$}  {:>10}", "in home", human(total));
+}
+
+/// Deletes, after asking, the overlays of packages that no generation has.
+fn collect_overlays(l: &Layout) -> Result<()> {
+    let mut kept = BTreeSet::new();
+    for n in gens::list(l)? {
+        match gens::manifest(l, n)?.homeless {
+            Some(h) => kept.extend(h.installed()),
+            // Without homeless, nothing says which are not needed.
+            None => return Ok(()),
+        }
+    }
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mounts = fhs::mounts();
+    let mut gone: Vec<(String, PathBuf)> = homeless::list(l)
+        .into_iter()
+        .filter(|(n, _)| !kept.contains(n))
+        .collect();
+    gone.retain(|(n, _)| {
+        let busy = homeless::in_use(n, &mounts);
+        if busy {
+            println!("the dotfiles of {n} are in use by a running program: kept");
+        }
+        !busy
+    });
+    if gone.is_empty() {
+        return Ok(());
+    }
+    println!("dotfiles of packages that are no longer installed:");
+    for (name, dir) in &gone {
+        println!("  {name}  {}", human(gens::dir_size(dir)));
+    }
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        println!("kept: run `pkg gc` in a terminal to delete them");
+        return Ok(());
+    }
+    print!("delete them? [y/N] ");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        println!("kept them");
+        return Ok(());
+    }
+    for (name, dir) in &gone {
+        crate::nar::remove_tree(dir)?;
+        println!("deleted the dotfiles of {name}");
+    }
     Ok(())
 }
 
@@ -616,7 +702,8 @@ fn run(sys: &Rc<Sys>, args: &[String], fakeroot: bool) -> Result<()> {
     let argv: Vec<OsString> = std::iter::once(bin.into())
         .chain(rest.iter().map(Into::into))
         .collect();
-    runner::reenter(&argv, &paths, fakeroot)
+    // Its package decides its home (homeless).
+    runner::reenter(&argv, &paths, fakeroot, Some(&p.attr))
 }
 
 /// `shell -p PKG... -- CMD...`, or the older `shell REF#PKG... -c CMD...`.
@@ -633,7 +720,7 @@ fn shell(sys: &Rc<Sys>, args: &[String], fakeroot: bool) -> Result<()> {
         Some(c) if !c.is_empty() => c.iter().map(Into::into).collect(),
         _ => vec![std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())],
     };
-    runner::reenter(&argv, &path, fakeroot)
+    runner::reenter(&argv, &path, fakeroot, None)
 }
 
 /// What `shell` gets: after `-p`, a bare name is an attribute of nixpkgs.
@@ -720,6 +807,7 @@ fn gc(sys: &Sys, args: &[String]) -> Result<()> {
             .map_or(3, |g| g.keep),
     };
     collect(sys, keep, true)?;
+    collect_overlays(&sys.layout)?;
     if args.iter().any(|a| a == "--cache") {
         let l = &sys.layout;
         let size = gens::dir_size(&l.cache);

@@ -1,7 +1,9 @@
 //! Running programs in the FHS view: the host's root with the store at /nix and
 //! the packages in /usr, made of namespaces and overlay mounts, without root.
 use crate::fhs::{self, Layer};
+use crate::homeless::{self, HIDDEN, Plan};
 use crate::layout::{BIN, Layout, PROFILE};
+use crate::store::mkdirs;
 use anyhow::{Context, Result, bail};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs;
@@ -17,31 +19,48 @@ pub const PROBE: &str = "__probe";
 
 /// Command that runs `argv` in the view. `extra` packages come first.
 pub fn command(argv: &[OsString], extra: &[String], fakeroot: bool) -> Command {
+    command_as(argv, extra, fakeroot, None)
+}
+
+/// The same for a program of package `pkg`, which decides its home.
+pub fn command_as(
+    argv: &[OsString],
+    extra: &[String],
+    fakeroot: bool,
+    pkg: Option<&str>,
+) -> Command {
     let mut c = Command::new("/proc/self/exe");
     c.arg0(crate::own::COMMAND)
         .arg(ENTER)
         .arg(if fakeroot { "fakeroot" } else { "" })
         .arg(extra.join(":"))
+        .arg(pkg.unwrap_or_default())
         .args(argv);
     c
 }
 
 /// Replaces this process by such a command, from any thread.
-pub fn reenter(argv: &[OsString], extra: &[String], fakeroot: bool) -> Result<()> {
-    Err(command(argv, extra, fakeroot).exec()).context("starting pkg again")
+pub fn reenter(
+    argv: &[OsString],
+    extra: &[String],
+    fakeroot: bool,
+    pkg: Option<&str>,
+) -> Result<()> {
+    Err(command_as(argv, extra, fakeroot, pkg).exec()).context("starting pkg again")
 }
 
 /// The other side of `reenter`: `None` if these are not its arguments.
 pub fn entry(l: &Layout, args: &[OsString]) -> Option<Result<()>> {
     match args {
-        [cmd, fakeroot, extra, argv @ ..] if cmd == ENTER => {
+        [cmd, fakeroot, extra, pkg, argv @ ..] if cmd == ENTER => {
             let extra: Vec<String> = extra
                 .to_string_lossy()
                 .split(':')
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
-            Some(exec(l, argv, &extra, fakeroot == "fakeroot"))
+            let pkg = pkg.to_str().filter(|p| !p.is_empty());
+            Some(exec(l, argv, &extra, fakeroot == "fakeroot", pkg))
         }
         [cmd] if cmd == PROBE => Some(probe()),
         _ => None,
@@ -79,8 +98,56 @@ fn base(p: &str) -> &str {
     p.trim_start_matches("/nix/store/")
 }
 
+/// The home of a program of `pkg` in a view that is there already, if it must
+/// be mounted: another package's overlay, or the real home, is there now.
+fn home_inside(l: &Layout, pkg: Option<&str>) -> Result<Option<Plan>> {
+    if !Path::new(HIDDEN).is_dir() {
+        // Not a homeless view: there is no real home to start from.
+        return Ok(None);
+    }
+    let Some(h) = fhs::manifest(l)?.homeless else {
+        return Ok(None);
+    };
+    let plan = Plan::new(l, &h, pkg, true, |p| Some(p.into()))?;
+    if homeless::current(&plan.home) == Some(plan.name()) {
+        return Ok(None);
+    }
+    prepare(&plan)?;
+    Ok(Some(plan))
+}
+
+/// The home of a program of `pkg` in a new view, if the profile has homeless.
+fn home_outside(l: &Layout, pkg: Option<&str>) -> Result<Option<(Plan, PathBuf)>> {
+    let Some(h) = fhs::manifest(l)?.homeless else {
+        return Ok(None);
+    };
+    let host = |p: &str| fs::canonicalize(fhs::host(l, p).ok()?).ok();
+    let plan = Plan::new(l, &h, pkg, false, host)?;
+    prepare(&plan)?;
+    let shown = homeless::overlays(l);
+    mkdirs(&shown)?;
+    // The mount point, on sgoinfre; a view without it just does not show them.
+    let _ = mkdirs(&l.nix().join("overlay"));
+    Ok(Some((plan, fs::canonicalize(shown)?)))
+}
+
+/// Directories the overlay needs. A `work` left by a killed view is reused.
+fn prepare(plan: &Plan) -> Result<()> {
+    if let Some(d) = &plan.overlay {
+        mkdirs(&d.join("upper"))?;
+        mkdirs(&d.join("work"))?;
+    }
+    Ok(())
+}
+
 /// Replaces this process, which must have a single thread.
-pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> Result<()> {
+pub fn exec(
+    l: &Layout,
+    argv: &[OsString],
+    extra: &[String],
+    fakeroot: bool,
+    pkg: Option<&str>,
+) -> Result<()> {
     let Some((prog, rest)) = argv.split_first() else {
         bail!("nothing to run")
     };
@@ -95,7 +162,8 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
         // The view is there already; only the extra packages are missing.
         first.extend(extra.iter().map(|p| format!("{p}/bin")));
         let hidden = extra.iter().any(|p| fs::symlink_metadata(p).is_err());
-        if hidden {
+        let home = home_inside(l, pkg)?;
+        if hidden || home.is_some() {
             // SAFETY: geteuid cannot fail.
             unshare(unsafe { libc::geteuid() })?;
             let slash = Path::new("/");
@@ -106,7 +174,17 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
                 libc::MS_SLAVE | libc::MS_REC,
                 b"",
             )?;
+        }
+        if hidden {
             overlay(&stores(l)?, Path::new("/nix/store"))?;
+        }
+        if let Some(plan) = home {
+            let cwd = std::env::current_dir().ok();
+            mount_home(&plan, &plan.home, &|p| p.to_owned())?;
+            // Into the home that is there now.
+            if let Some(cwd) = cwd {
+                let _ = std::env::set_current_dir(cwd);
+            }
         }
         if fakeroot {
             fake_root()?;
@@ -119,14 +197,23 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
             .iter()
             .any(|p| fs::symlink_metadata(l.store().join(base(p))).is_err());
         let stores = if temporary { stores(l)? } else { vec![] };
-        enter(&layer, &nix, &stores, fakeroot)?;
+        let home = home_outside(l, pkg)?;
+        enter(&layer, &nix, &stores, fakeroot, home.as_ref())?;
         if std::env::set_current_dir(&cwd).is_err() {
             std::env::set_current_dir("/")?;
         }
     }
-    first.push(BIN.to_owned());
-    // Finds packages that are added while the view is open.
-    first.push(l.shims().to_string_lossy().into_owned());
+    let shims = l.shims().to_string_lossy().into_owned();
+    if Path::new(HIDDEN).is_dir() {
+        // homeless: a package started from here decides its own home, so its
+        // command must go through pkg42.
+        first.push(shims);
+        first.push(BIN.to_owned());
+    } else {
+        first.push(BIN.to_owned());
+        // Finds packages that are added while the view is open.
+        first.push(shims);
+    }
     let mut cmd = Command::new(prog);
     cmd.args(rest);
     let old = std::env::var("PATH").unwrap_or_default();
@@ -167,7 +254,11 @@ pub fn shim(l: &Layout, name: &str, args: Vec<OsString>) -> Result<()> {
         prog = format!("{PROFILE}/bin/{name}");
     }
     let argv: Vec<OsString> = std::iter::once(prog.into()).chain(args).collect();
-    exec(l, &argv, &[], false)
+    // The package of the command decides its home.
+    let pkg = fhs::manifest(l)
+        .ok()
+        .and_then(|m| m.homeless?.owner(&l.profiles().join("current"), name));
+    exec(l, &argv, &[], false, pkg.as_deref())
 }
 
 fn check(r: libc::c_int, what: impl FnOnce() -> String) -> Result<()> {
@@ -246,14 +337,142 @@ fn lowerdir(dirs: &[PathBuf]) -> Vec<u8> {
         if i > 0 {
             v.push(b':');
         }
-        for c in d.as_os_str().to_owned().into_vec() {
-            if b"\\:,".contains(&c) {
-                v.push(b'\\');
-            }
-            v.push(c);
-        }
+        escape(d, &mut v);
     }
     v
+}
+
+fn escape(d: &Path, v: &mut Vec<u8>) {
+    for c in d.as_os_str().to_owned().into_vec() {
+        if b"\\:,".contains(&c) {
+            v.push(b'\\');
+        }
+        v.push(c);
+    }
+}
+
+/// A writable overlay of `lower`, in the user's own namespace: its changes go to
+/// `dir`/upper.
+fn overlay_rw(lower: &Path, dir: &Path, to: &Path) -> Result<()> {
+    let mut o = lowerdir(&[lower.to_owned()]);
+    o.extend_from_slice(b",upperdir=");
+    escape(&dir.join("upper"), &mut o);
+    o.extend_from_slice(b",workdir=");
+    escape(&dir.join("work"), &mut o);
+    o.extend_from_slice(b",userxattr");
+    mount(Path::new("overlay"), to, "overlay", 0, &o)
+}
+
+/// The home of `plan` on `target`. `host` gives the paths of the plan as seen
+/// from here.
+fn mount_home(plan: &Plan, target: &Path, host: &dyn Fn(&Path) -> PathBuf) -> Result<()> {
+    let real = host(&plan.real);
+    if let Some(dir) = &plan.overlay {
+        let what = || {
+            format!(
+                "giving {} its own dotfiles (homeless; or put it in `except`)",
+                plan.name().unwrap_or_default()
+            )
+        };
+        overlay_rw(&real, &host(dir), target).with_context(what)?;
+        // Everything but dot entries stays real, and so do pkg42's own.
+        for e in fs::read_dir(&real)? {
+            let e = e?;
+            let kind = e.file_type()?;
+            let dot = e.file_name().as_bytes().starts_with(b".");
+            if !dot && (kind.is_dir() || kind.is_file()) {
+                bind(&e.path(), &target.join(e.file_name())).with_context(what)?;
+            }
+        }
+        for k in &plan.keep {
+            if real.join(k).is_dir() && target.join(k).is_dir() {
+                bind(&real.join(k), &target.join(k)).with_context(what)?;
+            }
+        }
+    } else if plan.real != plan.home {
+        // Inside another package's overlay.
+        bind(&real, target).context("showing the real home (homeless)")?;
+    }
+    for (rel, src) in &plan.files {
+        if let Err(e) = show(&host(src), &target.join(rel)) {
+            eprintln!("pkg: homeless: files.\"{}\": {e:#}", rel.display());
+        }
+    }
+    Ok(())
+}
+
+/// `src`, read-only at `dest`, which is made if it is not there.
+fn show(src: &Path, dest: &Path) -> Result<()> {
+    let dir = fs::metadata(src)
+        .with_context(|| format!("{} is missing: run `pkg sync`", src.display()))?
+        .is_dir();
+    match fs::symlink_metadata(dest) {
+        Ok(md) if md.file_type().is_symlink() => bail!("it is a link in home; remove it first"),
+        Ok(md) if md.is_dir() != dir => {
+            bail!("it is a {} in home", if dir { "file" } else { "directory" })
+        }
+        Ok(_) => {}
+        Err(_) => {
+            if let Some(p) = dest.parent() {
+                fs::create_dir_all(p)?;
+            }
+            if dir {
+                fs::create_dir(dest)?;
+            } else {
+                fs::File::create(dest)?;
+            }
+        }
+    }
+    bind(src, dest)?;
+    read_only(dest)
+}
+
+/// homeless-mgr's files under /, from the layer's `root`, for directories other
+/// than /usr and /etc, which have overlays already.
+fn root_entries(root: &Path, old: &str, new: &str) -> Result<()> {
+    let Ok(dir) = fs::read_dir(root) else {
+        return Ok(());
+    };
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    for e in dir {
+        let e = e?;
+        let name = e.file_name();
+        if name == "usr" || name == "etc" {
+            continue;
+        }
+        let (src, to) = (e.path(), Path::new(new).join(&name));
+        let host = Path::new(old).join(&name);
+        let what = || format!("homeless: /{}", name.to_string_lossy());
+        if e.file_type()?.is_symlink() || fs::symlink_metadata(&to).is_err() {
+            if fs::symlink_metadata(&to).is_ok() {
+                eprintln!("pkg: {}: the host has it already; skipped", what());
+                continue;
+            }
+            if e.file_type()?.is_symlink() {
+                symlink(fs::read_link(&src)?, &to).with_context(what)?;
+            } else {
+                mkdir(&to)?;
+                bind(&src, &to).with_context(what)?;
+                read_only(&to).with_context(what)?;
+            }
+            continue;
+        }
+        // An overlay would hide what is mounted below it.
+        let prefix = format!("{}/", host.display());
+        let below = mounts
+            .lines()
+            .filter_map(|l| l.split(' ').nth(4))
+            .any(|m| m.starts_with(&prefix));
+        if below {
+            eprintln!(
+                "pkg: {}: something is mounted below it on the host; skipped",
+                what()
+            );
+            continue;
+        }
+        overlay(&[src, host], &to).with_context(what)?;
+    }
+    Ok(())
 }
 
 fn pivot(new: &CString, old: &CString) -> Result<()> {
@@ -274,9 +493,14 @@ fn mkdir(p: &Path) -> Result<()> {
         .with_context(|| format!("creating {}", p.display()))
 }
 
-/// The host's /run plus opengl-driver(-32). Entries are bound one by one,
-/// because they have to stay writable.
-fn run_with(drivers: &[(&str, PathBuf)], host: &Path, to: &Path) -> Result<()> {
+/// The host's /run plus opengl-driver(-32), and the real home at HIDDEN if
+/// `home`. Entries are bound one by one, because they have to stay writable.
+fn run_with(
+    drivers: &[(&str, PathBuf)],
+    home: Option<&Path>,
+    host: &Path,
+    to: &Path,
+) -> Result<()> {
     let flags = libc::MS_NOSUID | libc::MS_NODEV;
     mount(Path::new("tmpfs"), to, "tmpfs", flags, b"mode=0755")?;
     for e in fs::read_dir(host)? {
@@ -301,11 +525,24 @@ fn run_with(drivers: &[(&str, PathBuf)], host: &Path, to: &Path) -> Result<()> {
             bind(driver, &dest)?;
         }
     }
+    if let Some(home) = home {
+        let rel = Path::new(HIDDEN).strip_prefix("/run").expect("in /run");
+        let dest = to.join(rel);
+        fs::create_dir_all(&dest).context("making /run/pkg42 (homeless)")?;
+        bind(home, &dest)?;
+    }
     Ok(())
 }
 
 /// Moves this process into the view. With `stores`, /nix/store is their union.
-fn enter(layer: &Layer, nix: &Path, stores: &[PathBuf], fakeroot: bool) -> Result<()> {
+/// With `home`, homeless-mgr's home, and where the overlays are kept.
+fn enter(
+    layer: &Layer,
+    nix: &Path,
+    stores: &[PathBuf],
+    fakeroot: bool,
+    home: Option<&(Plan, PathBuf)>,
+) -> Result<()> {
     // SAFETY: geteuid cannot fail.
     unshare(unsafe { libc::geteuid() })?;
     let (old, new) = ("/oldroot", "/newroot");
@@ -355,24 +592,57 @@ fn enter(layer: &Layer, nix: &Path, stores: &[PathBuf], fakeroot: bool) -> Resul
         |v: &[PathBuf]| -> Vec<PathBuf> { v.iter().filter(|p| p.is_dir()).cloned().collect() };
     let (usr, local, etc) = ("/usr", "/usr/local", "/etc");
     let (over, pkgs) = (host(&layer.over()), host(&layer.usr()));
+    // homeless-mgr's files, on top of everything.
+    let root = host(&layer.root());
     let at = |p: &str| under(new, Path::new(p));
     overlay(
-        &existing(&[over, host(Path::new(usr)), pkgs.clone()]),
+        &existing(&[
+            under(&root.to_string_lossy(), Path::new(usr)),
+            over,
+            host(Path::new(usr)),
+            pkgs.clone(),
+        ]),
         &at(usr),
     )?;
     if at(local).is_dir() {
-        overlay(&existing(&[pkgs, host(Path::new(local))]), &at(local))?;
+        overlay(
+            &existing(&[
+                under(&root.to_string_lossy(), Path::new(local)),
+                pkgs,
+                host(Path::new(local)),
+            ]),
+            &at(local),
+        )?;
     }
-    let layer_etc = host(&layer.etc());
-    if layer_etc.is_dir() {
-        overlay(&[host(Path::new(etc)), layer_etc], &at(etc))?;
+    let etcs = existing(&[
+        under(&root.to_string_lossy(), Path::new(etc)),
+        host(Path::new(etc)),
+        host(&layer.etc()),
+    ]);
+    if etcs.len() > 1 {
+        overlay(&etcs, &at(etc))?;
     }
+    root_entries(&root, old, new)?;
     let drivers = [
         ("opengl-driver", host(&layer.driver())),
         ("opengl-driver-32", host(&layer.driver32())),
     ];
-    if drivers.iter().any(|(_, d)| d.is_dir()) {
-        run_with(&drivers, &host(Path::new("/run")), &at("/run"))?;
+    if drivers.iter().any(|(_, d)| d.is_dir()) || home.is_some() {
+        let real = home.map(|(p, _)| host(&p.real));
+        run_with(
+            &drivers,
+            real.as_deref(),
+            &host(Path::new("/run")),
+            &at("/run"),
+        )?;
+    }
+    if let Some((plan, shown)) = home {
+        mount_home(plan, &under(new, &plan.home), &host)?;
+        let to = store.join("overlay");
+        if to.is_dir() {
+            bind(&host(shown), &to)?;
+            read_only(&to)?;
+        }
     }
     read_only(newroot)?;
 

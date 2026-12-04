@@ -59,21 +59,30 @@ impl Layer {
     pub fn driver32(&self) -> PathBuf {
         self.0.join("driver32")
     }
+    /// homeless-mgr's read-only files under /, on top of everything.
+    pub fn root(&self) -> PathBuf {
+        self.0.join("root")
+    }
 }
 
-/// The layer for the active generation plus `extra` packages.
-pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
-    // After a kill only one of the two markers may be right.
+/// The manifest programs see. After a kill only one of the two markers may be
+/// right.
+pub fn manifest(l: &Layout) -> Result<Manifest> {
     let mut gen_ids = gens::active(l)
         .into_iter()
         .chain(gens::current(l))
         .peekable();
-    let m = match gen_ids.peek().copied() {
+    Ok(match gen_ids.peek().copied() {
         Some(n) => gen_ids
             .find_map(|n| gens::manifest(l, n).ok())
             .map_or_else(|| gens::manifest(l, n), Ok)?,
         None => Manifest::default(),
-    };
+    })
+}
+
+/// The layer for the active generation plus `extra` packages.
+pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
+    let m = manifest(l)?;
     let mut seen = BTreeSet::new();
     let paths: Vec<String> = extra
         .iter()
@@ -84,9 +93,10 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
     // Anything the result depends on.
     let host = fs::metadata(HOST_CACHE).map_or((0, 0, 0), |m| (m.mtime(), m.mtime_nsec(), m.len()));
     let key = Sha256::digest_display(format_args!(
-        "{LAYOUT}|{:x}|{host:?}|{paths:?}|{:?}",
+        "{LAYOUT}|{:x}|{host:?}|{paths:?}|{:?}|{:?}",
         Sha256::digest_bytes(LOADER),
-        (&m.loader, &m.drivers, &m.drivers32)
+        (&m.loader, &m.drivers, &m.drivers32),
+        m.homeless.as_ref().map(|h| &h.config.root)
     ));
     let dest = l.views().join(format!("{key:.32x}"));
     if dest.is_dir() {
@@ -107,12 +117,29 @@ pub fn layer(l: &Layout, extra: &[String]) -> Result<Layer> {
         let tree = merge(l, &m.drivers32, &|_| true, &str::is_empty)?;
         gens::write_tree(&tree, &dir.join("driver32"))?;
     }
+    if let Some(h) = &m.homeless {
+        root(&h.config.root, &dir.join("root"))?;
+    }
     match fs::rename(&dir, &dest) {
         // Another process was faster.
         Err(_) if dest.is_dir() => {}
         r => r.with_context(|| format!("creating {}", dest.display()))?,
     }
     Layer::open(&dest)
+}
+
+/// homeless-mgr's files under /: links into the store, in directories that
+/// overlayfs merges with the host's.
+fn root(entries: &BTreeMap<String, String>, dir: &Path) -> Result<()> {
+    for (at, target) in entries {
+        let dest = dir.join(at.trim_start_matches('/'));
+        let parent = dest.parent().context("an entry of root is /")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("homeless: root.\"{at}\" is inside another entry"))?;
+        std::os::unix::fs::symlink(target, &dest)
+            .with_context(|| format!("homeless: root.\"{at}\" is given twice"))?;
+    }
+    Ok(())
 }
 
 /// Host path of something in the store, with links followed inside it.

@@ -429,6 +429,20 @@ fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
     if !g.narrow {
         m.drivers32.clear();
     }
+    // The default drivers come from the flake's `nixpkgs` input; a profile that
+    // gets nixpkgs some other way has none, and OpenGL fails at run time.
+    for (uses, none, out) in [
+        (g.wide, m.drivers.is_empty(), "drivers"),
+        (g.narrow, m.drivers32.is_empty(), "drivers32"),
+    ] {
+        if uses && none {
+            eprintln!(
+                "warning: programs here use OpenGL, Vulkan or OpenCL, but the profile has \
+                 no {out}: it has no `nixpkgs` input to take Mesa from. Give it a \
+                 `{out}.<system>` output (a list of driver packages)."
+            );
+        }
+    }
     sys.store.lock()?;
     let before = own::installed(&sys.layout);
     own::adopt(sys, &m)?;

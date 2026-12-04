@@ -16,6 +16,13 @@
       # the package's build environment, whose RUSTFLAGS are for that build only.
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer ];
+        # `pkg` here is the one built from this checkout (`make` or `cargo
+        # build --release`), not the installed one. Same target as the Makefile:
+        # build output stays on goinfre.
+        shellHook = ''
+          export CARGO_TARGET_DIR=''${CARGO_TARGET_DIR:-$HOME/goinfre/.pkg42-build/target}
+          export PATH=$CARGO_TARGET_DIR/release:$PATH
+        '';
       };
 
       packages.${system} = rec {

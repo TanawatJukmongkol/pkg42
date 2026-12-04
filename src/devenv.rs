@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io::IsTerminal;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -166,11 +167,48 @@ pub fn hook(l: &Layout, arg: Option<&String>) -> Result<()> {
         true => own,
         false => std::env::current_exe()?,
     };
+    // First, so that a shell that is replaced does not run the rest.
+    if let Some(sh) = outside_shell(l, &exe) {
+        print!(
+            "{}",
+            shell.enter(&exe.to_string_lossy(), &sh.to_string_lossy())
+        );
+    }
     print!(
         "{}",
         shell.hook(&exe.to_string_lossy(), crate::complete::ENABLED)
     );
     Ok(())
+}
+
+/// The program of the shell that runs `pkg env`, if it should be started again
+/// in the view: it is outside, and nothing said not to. The command that it
+/// will run is tried first, with `exe` (which may be another version than this
+/// one), because a shell that is replaced by a failing command is gone, and so
+/// is the terminal that it was in.
+fn outside_shell(l: &Layout, exe: &Path) -> Option<PathBuf> {
+    if ["PKG42_ENTERED", "PKG42_NO_VIEW"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+        || !std::io::stdin().is_terminal()
+        || crate::runner::inside(l)
+    {
+        return None;
+    }
+    // `eval "$(pkg env)"` runs us in the shell or a fork of it: same program.
+    let parent = std::os::unix::process::parent_id();
+    let sh = fs::read_link(format!("/proc/{parent}/exe")).ok()?;
+    if !sh.is_file() {
+        // Replaced since it started: " (deleted)".
+        return None;
+    }
+    let tried = Command::new(exe)
+        .args(["shell", "--", "/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    tried.is_ok_and(|s| s.success()).then_some(sh)
 }
 
 fn decode(s: &str) -> Option<State> {

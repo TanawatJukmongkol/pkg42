@@ -40,7 +40,8 @@ pkg - pkg42, rootless flake package manager for 42 workstations
   list [-q]                installed packages and their sizes (-q: names only)
   search TEXT              search nixpkgs
   run REF#PKG [ARGS...]    run a package without installing it
-  shell REF#PKG... [-c CMD...]   shell (or command) with packages in PATH
+  shell -p PKG... [-- CMD...]    shell (or command) with packages in PATH;
+                           PKG is a nixpkgs name or REF#PKG
   build REF#PKG...         build or download, print store paths
   generations              list generations
   rollback [N]             go back to the previous (or given) generation
@@ -73,7 +74,9 @@ pub fn main(layout: Layout, args: Vec<OsString>) -> Result<()> {
     // `run` and `shell` pass trailing words through: only look at leading options there.
     let own = match cmd.as_str() {
         "complete" => 0,
-        "run" | "shell" | "develop" => args
+        // Options may follow the packages; the command begins after `--` (or `-c`).
+        "shell" => args.iter().take_while(|a| *a != "--" && *a != "-c").count(),
+        "run" | "develop" => args
             .iter()
             .take_while(|a| a.starts_with('-') && *a != "-c")
             .count(),
@@ -324,8 +327,9 @@ fn realise_packages(
     Ok(true)
 }
 
-/// Does anything in the closure load OpenGL or Vulkan drivers, as 64-bit and as
-/// 32-bit programs? They are too big to have otherwise. Steam's closure has both.
+/// Does anything in the closure load OpenGL, Vulkan or OpenCL drivers, as 64-bit
+/// and as 32-bit programs? They are too big to have otherwise. Steam's closure
+/// has both.
 fn uses_graphics(sys: &Sys, pkgs: &[Package]) -> Result<(bool, bool)> {
     let roots = pkgs
         .iter()
@@ -340,6 +344,8 @@ fn uses_graphics(sys: &Sys, pkgs: &[Package]) -> Result<(bool, bool)> {
             "lib/libGL.so.1"
         } else if n.starts_with("vulkan-loader-") {
             "lib/libvulkan.so.1"
+        } else if n.starts_with("ocl-icd-") {
+            "lib/libOpenCL.so.1"
         } else {
             continue;
         };
@@ -415,6 +421,12 @@ fn sync(sys: &Rc<Sys>, up: &Update) -> Result<()> {
         "generation {n}: {} packages, {bins} commands",
         m.names.len()
     );
+    if let Some(g) = m.gc.filter(|g| g.auto) {
+        // The new generation is in place; a failure here loses nothing.
+        if let Err(e) = collect(sys, g.keep, false) {
+            eprintln!("warning: automatic gc failed: {e:#}");
+        }
+    }
     if std::env::var_os(devenv::STATE).is_none() {
         let own = sys.layout.shims().join(own::COMMAND);
         let me = match own.exists() {
@@ -586,17 +598,39 @@ fn run(sys: &Rc<Sys>, args: &[String], fakeroot: bool) -> Result<()> {
     runner::reenter(&argv, &paths, fakeroot)
 }
 
+/// `shell -p PKG... -- CMD...`, or the older `shell REF#PKG... -c CMD...`.
 fn shell(sys: &Rc<Sys>, args: &[String], fakeroot: bool) -> Result<()> {
-    let at = args.iter().position(|a| a == "-c").unwrap_or(args.len());
+    let at = args
+        .iter()
+        .position(|a| a == "--" || a == "-c")
+        .unwrap_or(args.len());
     let mut path = Vec::new();
-    for s in &args[..at] {
-        path.extend(get(sys, s)?.installed());
+    for s in shell_packages(&args[..at])? {
+        path.extend(get(sys, &s)?.installed());
     }
     let argv: Vec<OsString> = match args.get(at + 1..) {
         Some(c) if !c.is_empty() => c.iter().map(Into::into).collect(),
         _ => vec![std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())],
     };
     runner::reenter(&argv, &path, fakeroot)
+}
+
+/// What `shell` gets: after `-p`, a bare name is an attribute of nixpkgs.
+fn shell_packages(words: &[String]) -> Result<Vec<String>> {
+    let mut names = false;
+    let mut v = Vec::new();
+    for w in words {
+        if w == "-p" || w == "--packages" {
+            names = true;
+        } else if w.starts_with('-') {
+            bail!("unknown option '{w}'");
+        } else if names && !w.contains('#') && !w.starts_with(['.', '/', '~']) {
+            v.push(format!("nixpkgs#{w}"));
+        } else {
+            v.push(w.clone());
+        }
+    }
+    Ok(v)
 }
 
 fn develop(sys: &Rc<Sys>, args: &[String]) -> Result<()> {
@@ -658,8 +692,28 @@ fn gc(sys: &Sys, args: &[String]) -> Result<()> {
             .get(i + 1)
             .and_then(|s| s.parse().ok())
             .context("--keep needs a number")?,
-        None => 3,
+        // What the profile says, else 3.
+        None => gens::current(&sys.layout)
+            .and_then(|n| gens::manifest(&sys.layout, n).ok())
+            .and_then(|m| m.gc)
+            .map_or(3, |g| g.keep),
     };
+    collect(sys, keep, true)?;
+    if args.iter().any(|a| a == "--cache") {
+        let l = &sys.layout;
+        let size = gens::dir_size(&l.cache);
+        for d in ["sources", "build", "logs", "eval", "index"] {
+            crate::nar::remove_tree(&l.cache.join(d))?;
+        }
+        println!("cleared local caches, freed {}", human(size));
+    }
+    Ok(())
+}
+
+/// Deletes all but the newest `keep` generations and what only they need. With
+/// `temp`, also empties the temporary store on goinfre, which holds the shells
+/// of `pkg develop` and direnv: an automatic gc leaves it alone.
+fn collect(sys: &Sys, keep: usize, temp: bool) -> Result<()> {
     sys.store.lock()?;
     let l = &sys.layout;
     let used: Vec<u32> = gens::current(l)
@@ -695,18 +749,14 @@ fn gc(sys: &Sys, args: &[String]) -> Result<()> {
     sys.store.sweep()?;
     fhs::sweep(l)?;
     println!("sgoinfre: deleted {count} paths, freed {}", human(freed));
+    if !temp {
+        return Ok(());
+    }
     if fhs::mounts().iter().any(|m| m.contains(&*temp_name(l))) {
         println!("goinfre: temporary packages are in use, keeping them");
     } else {
         println!("goinfre: freed {}", human(sys.store.clear_temp()?));
         devenv::clear(l)?;
-    }
-    if args.iter().any(|a| a == "--cache") {
-        let size = gens::dir_size(&l.cache);
-        for d in ["sources", "build", "logs", "eval", "index"] {
-            crate::nar::remove_tree(&l.cache.join(d))?;
-        }
-        println!("cleared local caches, freed {}", human(size));
     }
     Ok(())
 }
@@ -953,7 +1003,19 @@ fn probe(dir: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::template;
+    use super::{shell_packages, template};
+
+    #[test]
+    fn shell_names_are_nixpkgs() {
+        let w = |v: &[&str]| shell_packages(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            w(&["-p", "jq", "nixpkgs#gdb", ".#x", "github:a/b#c"]).unwrap(),
+            ["nixpkgs#jq", "nixpkgs#gdb", ".#x", "github:a/b#c"]
+        );
+        // Without -p, words are references as before.
+        assert_eq!(w(&["nixpkgs#jq"]).unwrap(), ["nixpkgs#jq"]);
+        assert!(w(&["-x"]).is_err());
+    }
 
     #[test]
     fn template_with_and_without_itself() {

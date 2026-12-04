@@ -1,6 +1,6 @@
 //! Profiles, generations and shims.
 use crate::core::profile::{self, Conflict, Kind, Tree};
-use crate::flake::Package;
+use crate::flake::{GcSettings, Package};
 use crate::layout::Layout;
 use crate::nar;
 use crate::own;
@@ -34,6 +34,9 @@ pub struct Manifest {
     /// Variables for shells.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Garbage collection settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc: Option<GcSettings>,
 }
 
 impl Manifest {
@@ -59,7 +62,9 @@ impl Manifest {
             paths: paths(false, false, false),
             names: packages
                 .iter()
-                .filter(|p| !p.loader && !p.driver && !p.driver32 && p.vars.is_none())
+                .filter(|p| {
+                    !p.loader && !p.driver && !p.driver32 && p.vars.is_none() && p.gc.is_none()
+                })
                 .map(|p| p.name.clone())
                 .collect(),
             loader: paths(true, false, false),
@@ -70,6 +75,7 @@ impl Manifest {
                 .filter_map(|p| p.vars.clone())
                 .flatten()
                 .collect(),
+            gc: packages.iter().find_map(|p| p.gc),
         }
     }
 }

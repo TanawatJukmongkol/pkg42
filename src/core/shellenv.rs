@@ -178,6 +178,49 @@ impl Shell {
         format!("{hook}{complete}{}", "_pkg42_hook\n")
     }
 
+    /// Code that replaces an interactive shell outside the view by the same
+    /// shell (`shell`, a path) in it: `exe shell -- shell`. The new shell
+    /// counts itself in SHLVL again after `exec` took one off: the level stays.
+    pub fn enter(self, exe: &str, shell: &str) -> String {
+        let (q, s) = (self.quote(exe), self.quote(shell));
+        let run = format!("{q} shell -- {s}");
+        // Not under `-c` (a script). `pkg env` saw a terminal already.
+        let (when, login) = match self {
+            Self::Zsh => (
+                "[[ -o interactive && -z ${ZSH_EXECUTION_STRING-} ]]",
+                "[[ -o login ]]",
+            ),
+            Self::Bash => (
+                "[[ $- == *i* && -z ${BASH_EXECUTION_STRING-} ]]",
+                "shopt -q login_shell",
+            ),
+            Self::Fish => ("status is-interactive", "status is-login"),
+        };
+        // All three lower SHLVL by one for `exec`.
+        match self {
+            // At the first prompt: in `pkg env fish | source` the terminal
+            // belongs to that pipeline, and a shell started from inside it
+            // could not read the terminal and would exit at once.
+            Self::Fish => format!(
+                "if {when}\n\
+                 \x20 function _pkg42_enter --on-event fish_prompt\n\
+                 \x20   functions -e _pkg42_enter\n\
+                 \x20   set -gx PKG42_ENTERED 1\n\
+                 \x20   {login}; and exec {run} -l\n\
+                 \x20   exec {run}\n\
+                 \x20 end\n\
+                 end\n"
+            ),
+            _ => format!(
+                "if {when}; then\n\
+                 \x20 export PKG42_ENTERED=1\n\
+                 \x20 {login} && exec {run} -l\n\
+                 \x20 exec {run}\n\
+                 fi\n"
+            ),
+        }
+    }
+
     fn prompt_hook(self, q: &str, run: &str) -> String {
         match self {
             Self::Zsh => format!(
@@ -248,6 +291,17 @@ pub fn is_name(k: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entering_the_view_is_one_exec() {
+        for sh in [Shell::Zsh, Shell::Bash, Shell::Fish] {
+            let code = sh.enter("/h/pkg", "/usr/bin/it's");
+            let run = format!("exec '/h/pkg' shell -- {}", sh.quote("/usr/bin/it's"));
+            assert!(code.contains(&format!("{run} -l\n")), "{code}");
+            assert!(code.contains(&format!("{run}\n")), "{code}");
+            assert!(code.contains("PKG42_ENTERED"), "{code}");
+        }
+    }
 
     type Env = BTreeMap<String, String>;
 

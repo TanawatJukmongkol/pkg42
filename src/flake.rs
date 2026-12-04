@@ -35,6 +35,18 @@ pub struct Package {
     /// The `env` output; such an entry has no outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vars: Option<BTreeMap<String, String>>,
+    /// The `gc` output; such an entry has no outputs either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc: Option<GcSettings>,
+}
+
+/// From the profile's `gc` output.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GcSettings {
+    /// Collect garbage after every sync.
+    pub auto: bool,
+    /// Generations to keep.
+    pub keep: usize,
 }
 
 impl Package {

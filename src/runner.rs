@@ -50,7 +50,7 @@ pub fn entry(l: &Layout, args: &[OsString]) -> Option<Result<()>> {
 
 /// Is /nix already ours (we run inside `pkg shell` or a shim)? The store in it
 /// may be an overlay.
-fn inside(l: &Layout) -> bool {
+pub fn inside(l: &Layout) -> bool {
     match (fs::metadata("/nix"), fs::metadata(l.nix())) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
         _ => false,
@@ -95,15 +95,9 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
         // The view is there already; only the extra packages are missing.
         first.extend(extra.iter().map(|p| format!("{p}/bin")));
         let hidden = extra.iter().any(|p| fs::symlink_metadata(p).is_err());
-        if fakeroot || hidden {
-            // SAFETY: geteuid cannot fail.
-            unshare(if fakeroot {
-                0
-            } else {
-                unsafe { libc::geteuid() }
-            })?;
-        }
         if hidden {
+            // SAFETY: geteuid cannot fail.
+            unshare(unsafe { libc::geteuid() })?;
             let slash = Path::new("/");
             mount(
                 Path::new("none"),
@@ -113,6 +107,9 @@ pub fn exec(l: &Layout, argv: &[OsString], extra: &[String], fakeroot: bool) -> 
                 b"",
             )?;
             overlay(&stores(l)?, Path::new("/nix/store"))?;
+        }
+        if fakeroot {
+            fake_root()?;
         }
     } else {
         let layer = fhs::layer(l, extra)?;
@@ -304,11 +301,7 @@ fn run_with(drivers: &[(&str, PathBuf)], host: &Path, to: &Path) -> Result<()> {
 /// Moves this process into the view. With `stores`, /nix/store is their union.
 fn enter(layer: &Layer, nix: &Path, stores: &[PathBuf], fakeroot: bool) -> Result<()> {
     // SAFETY: geteuid cannot fail.
-    unshare(if fakeroot {
-        0
-    } else {
-        unsafe { libc::geteuid() }
-    })?;
+    unshare(unsafe { libc::geteuid() })?;
     let (old, new) = ("/oldroot", "/newroot");
     let slash = Path::new("/");
     mount(
@@ -383,7 +376,17 @@ fn enter(layer: &Layer, nix: &Path, stores: &[PathBuf], fakeroot: bool) -> Resul
     let r = unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) };
     check(r, || "leaving the old root".into())?;
     std::env::set_current_dir("/")?;
+    if fakeroot {
+        fake_root()?;
+    }
     Ok(())
+}
+
+/// Uid 0, in namespaces below the view's. The mounts that come down from the
+/// view are locked there by the kernel: this root cannot make /nix writable,
+/// nor unmount what covers the store.
+fn fake_root() -> Result<()> {
+    unshare(0)
 }
 
 /// Can this machine make views?

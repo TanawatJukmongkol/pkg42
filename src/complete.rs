@@ -84,7 +84,11 @@ fn candidates(sys: &Sys, words: &[String]) -> Vec<String> {
             .collect(),
         "run" | "shell" | "build" => {
             if cur.starts_with('-') {
-                return options(&["--fakeroot", "-c", "-L"]);
+                return options(if words[0].as_str() == "shell" {
+                    &["--fakeroot", "-p", "--", "-L"]
+                } else {
+                    &["--fakeroot", "-L"]
+                });
             }
             match cur.split_once('#') {
                 Some(("nixpkgs", p)) => packages(sys, p, "nixpkgs#"),

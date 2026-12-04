@@ -7,6 +7,8 @@ ID=pkg42-crash-test-$$
 W=$(mktemp -d)
 export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
+# Never the real ~/.profile: sync writes the shims of this test into it.
+export PKG42_LOGIN=$W/profile
 fails=0
 cleanup() { chmod -R u+w "$PKG42_ROOT" "$PKG42_CACHE" 2>/dev/null; rm -rf "$PKG42_ROOT" "$PKG42_CACHE" "$W"; }
 trap cleanup EXIT

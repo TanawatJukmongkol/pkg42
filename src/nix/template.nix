@@ -43,9 +43,13 @@
       # Variables for your shells; `pkg env` keeps them up to date.
       # env.${system} = { EDITOR = "nvim"; };
 
-      # What programs find in /run/opengl-driver, if a package uses OpenGL or
-      # Vulkan. This is the default.
-      # drivers.${system} = [ pkgs.mesa ];
+      # Collect garbage after every sync (add, remove, update), keeping the
+      # newest `keep` generations; `keep` is also what `pkg gc` keeps.
+      # gc = { auto = true; keep = 3; };
+
+      # What programs find in /run/opengl-driver, if a package uses OpenGL,
+      # Vulkan or OpenCL. This is the default.
+      # drivers.${system} = [ pkgs.mesa pkgs.mesa.opencl ];
       # The same for 32-bit programs such as Steam's, in /run/opengl-driver-32.
       # drivers32.${system} = [ pkgs.pkgsi686Linux.mesa ];
     };

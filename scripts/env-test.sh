@@ -7,6 +7,8 @@ ID=pkg42-env-test-$$
 W=$(mktemp -d)
 export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
+# Never the real ~/.profile: sync writes the shims of this test into it.
+export PKG42_LOGIN=$W/profile
 export HOOK_PKG42=$PKG42 W; unset __PKG42_ENV XDG_DATA_DIRS CC
 export PATH=/usr/local/bin:/usr/bin:/bin
 fails=0
@@ -36,6 +38,39 @@ ok "... and go away" in_zsh 't "[[ \$FOO = 1 ]]"; pkg sync; p; t "[[ -z \${FOO+x
 ok "the exit status survives" in_bash 'false; p; t "[ $? = 1 ]"'
 ok "PATH does not grow" in_zsh 'a=$PATH; for i in 1 2 3; do p; done; t "[[ \$a = \$PATH ]]"; n=$(zsh -fic "eval \"\$(\$HOOK_PKG42 env zsh)\"; print -l \$path" | grep -cx "$W/state/bin"); t "[[ $n = 1 ]]"'
 ok "a prompt takes less than 20 ms" in_zsh 'zmodload zsh/datetime; a=$EPOCHREALTIME; for i in {1..50}; do p; done; b=$(( (EPOCHREALTIME - a) * 20 )); print $b ms; t "(( $b < 20 ))"'
+
+echo "# the shell moves into the view"
+# on_tty SHELL LINE...: an interactive SHELL on a terminal, in an empty home;
+# what it prints goes to $W/tty (the terminal echoes the input too).
+mkdir -p "$W/home"; touch "$W/home/.zshrc"
+# Line by line, as typed: a shell may read ahead what it has not run yet.
+on_tty() { local sh=$1; shift; (cd "$W" && for l in "$@" exit; do sleep 1; printf '%s\n' "$l"; done | HOME=$W/home ZDOTDIR=$W/home script -qec "$sh" /dev/null | tr -d '\r' | sed 's/\x1b\[[?0-9;]*[a-zA-Z]//g' >"$W/tty"); }
+# says WORD: the output has WORD on a line of its own
+says() { grep -qax "$1" "$W/tty" || { echo "no '$1' in:"; cat -v "$W/tty"; return 1; }; }
+silent() { ! grep -qax "$1" "$W/tty" || { echo "'$1' in:"; cat -v "$W/tty"; return 1; }; }
+# x is set before the hook: a shell that was replaced has lost it.
+probe='[ -d /nix/store ] && echo VIEW; echo L=$SHLVL; echo "X=$x"'
+replaced() { says VIEW && says X= && says "$base"; }
+stays() { silent VIEW && says X=kept; }
+on_tty "zsh -fi" x=kept "$probe"; base=$(grep -ax 'L=[0-9]*' "$W/tty")
+on_tty "zsh -fi" x=kept 'eval "$($HOOK_PKG42 env zsh)"' "$probe"
+ok "zsh: replaced by itself in the view, same SHLVL" replaced
+on_tty "bash --norc -i" x=kept "$probe"; base=$(grep -ax 'L=[0-9]*' "$W/tty")
+on_tty "bash --norc -i" x=kept 'eval "$($HOOK_PKG42 env bash)"' "$probe"
+ok "bash: replaced by itself in the view, same SHLVL" replaced
+on_tty "bash --norc -il" 'eval "$($HOOK_PKG42 env bash)"' 'shopt -q login_shell && echo LOGIN'
+ok "bash: a login shell stays one" says LOGIN
+if type fish >/dev/null 2>&1; then
+  on_tty "fish -N -i" "$HOOK_PKG42 env fish | source" 'test -d /nix/store; and echo VIEW'
+  ok "fish: replaced by itself in the view" says VIEW
+fi
+on_tty "zsh -fi" x=kept 'eval "$(PKG42_ROOT=$W/nowhere $HOOK_PKG42 env zsh)"' "$probe"
+ok "no view possible (no store): the shell stays" stays
+on_tty "zsh -fi" x=kept 'eval "$(PKG42_NO_VIEW=1 $HOOK_PKG42 env zsh)"' "$probe"
+ok "PKG42_NO_VIEW=1: the shell stays" stays
+ok "not replaced without a terminal" sh -c "zsh -fic 'eval \"\$(\$HOOK_PKG42 env zsh)\"; [ -d /nix/store ] || echo ALIVE' </dev/null | grep -qx ALIVE"
+ok "inside the view: not again" "$PKG42" shell -- bash -c "$(declare -f on_tty says silent stays); W=$W probe='$probe'"'
+on_tty "zsh -fi" x=kept "eval \"\$(\$HOOK_PKG42 env zsh)\"" "$probe"; says VIEW && says X=kept'
 
 echo "# completion"
 ok "zsh: not completed as Solaris's pkg" sh -c "cd $W && zsh -fic 'autoload -Uz compinit; eval \"\$(\$HOOK_PKG42 env zsh)\"; compinit -u -D; _pkg42_hook; [[ \$_comps[pkg] != _pkg5 ]]'"

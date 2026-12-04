@@ -31,15 +31,24 @@ store under its recorded hash, and nothing has to be compiled again.
     pkg list                    # with sizes: everything it needs, and what only it needs
     pkg add ripgrep jq          pkg remove jq
     pkg run nixpkgs#cowsay -- hi
-    pkg shell nixpkgs#gdb nixpkgs#valgrind
+    pkg shell -p gdb valgrind   # or -p nixpkgs#gdb; add -- CMD to run one command
     pkg build .#thing           # any flake; builds locally if not cached
     pkg update                  pkg rollback
-    pkg gc --keep 3
+    pkg gc --keep 3             # or automatically after every sync, see below
     pkg sync                    # after a sgoinfre wipe, or on a new workstation
 
 Your profile is the flake in `~/.config/pkg42`. Everything under
 `packages.x86_64-linux` is installed. `add` and `remove` only edit
 `packages.json`; put your own derivations in `flake.nix`.
+
+To collect garbage after every `sync`, `add`, `remove` and `update`, uncomment
+the `gc` line in `flake.nix`:
+
+    gc = { auto = true; keep = 3; };
+
+It deletes all but the newest `keep` generations and what only they need from
+sgoinfre; `pkg gc` without `--keep` keeps as many. Unlike `pkg gc`, it leaves
+the temporary store on goinfre alone, so dev shells stay ready.
 
 ## The shell's environment
 
@@ -47,6 +56,12 @@ Your profile is the flake in `~/.config/pkg42`. Everything under
 every prompt it applies what has changed. It takes about a millisecond and does
 not need sgoinfre.
 
+* An interactive shell on a terminal that is not in the view yet (a console,
+  ssh, a terminal not started from pkg42) replaces itself by the same shell in
+  it, like `exec pkg shell`: `SHLVL` stays, a login shell stays one, and
+  `/usr`, `/nix` and the rest look the same as in commands from pkg42. The view
+  is tried first; if it cannot be made, the shell just stays where it is.
+  `PKG42_NO_VIEW=1` turns this off.
 * Installed commands appear in open shells, and removed ones go.
 * `env.x86_64-linux = { EDITOR = "nvim"; }` in your `flake.nix` sets variables.
 * In a project with a `devShell` in its `flake.nix`, `pkg allow` loads that shell
@@ -156,12 +171,15 @@ login. Keyboard shortcuts, Alt+F2 and other programs then find installed command
 by name after the next login. Edit the file outside the block; a link to it is
 followed.
 
-### OpenGL and Vulkan
+### OpenGL, Vulkan and OpenCL
 
 Programs built by Nix find Nix's Mesa in `/run/opengl-driver`, as on NixOS. It is
-downloaded only if an installed package uses OpenGL or Vulkan. Set
+downloaded only if an installed package uses OpenGL, Vulkan or OpenCL. OpenCL
+comes from Mesa's rusticl, which runs on the GPU; its entry is in
+`/run/opengl-driver/etc/OpenCL/vendors`, where Nix's OpenCL loader looks. Set
 `drivers.x86_64-linux` in your `flake.nix` for other drivers. Host programs use
-the host's. The host's libraries never get into programs built by Nix.
+the host's (`/etc/OpenCL/vendors` stays the host's). The host's libraries never
+get into programs built by Nix.
 
 Local builds do not use the view. They stay isolated, so that results match the
 binary cache.
@@ -180,7 +198,9 @@ derivations get network access. Builds run on goinfre; results go to the store.
 
 * `__fakeroot = "1";` in a derivation maps its builder to uid 0. Only one uid is
   mapped, so `chown` to other users fails; use nixpkgs' `fakeroot` for that.
-* `pkg shell --fakeroot` and `run --fakeroot` do the same for commands.
+* `pkg shell --fakeroot` and `run --fakeroot` do the same for commands. Their
+  root cannot make the store writable: the view is made in the namespaces
+  above it, so the kernel keeps the read-only mounts locked.
 * Extended attributes are hidden from builders (seccomp), because NFSv4 ACLs on
   sgoinfre break `cp -p`.
 

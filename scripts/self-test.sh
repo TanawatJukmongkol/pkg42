@@ -8,6 +8,8 @@ W=$(mktemp -d)
 export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data PKG42_MIRROR=$W/pkg42.git
 export PKG42_BIN=$W/bin
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
+# Never the real ~/.profile: sync writes the shims of this test into it.
+export PKG42_LOGIN=$W/profile
 P=$PKG42_STATE/bin/pkg
 fails=0
 wipe() { chmod -R u+w "$@" 2>/dev/null; rm -rf "$@"; }

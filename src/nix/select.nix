@@ -48,17 +48,24 @@ in
 
   # Everything under packages.<system>, the profile, and loader.<system>, the
   # libraries for programs that were not built by Nix. drivers.<system> is what
-  # appears in /run/opengl-driver, if anything uses OpenGL or Vulkan;
+  # appears in /run/opengl-driver, if anything uses OpenGL, Vulkan or OpenCL;
   # drivers32.<system> appears in /run/opengl-driver-32, if anything 32-bit does.
-  # env.<system> are variables for shells.
+  # env.<system> are variables for shells. gc = { auto; keep; } makes every
+  # sync collect garbage, keeping that many generations.
   all =
     flake: system:
     let
       ps = flake.outputs.packages.${system} or { };
       ls = flake.outputs.loader.${system} or [ ];
       vars = flake.outputs.env.${system} or { };
+      gc = flake.outputs.gc or null;
+      keep = gc.keep or 3;
       mesa = flake.inputs.nixpkgs.legacyPackages.${system}.mesa or null;
-      ds = flake.outputs.drivers.${system} or (if mesa == null then [ ] else [ mesa ]);
+      # With Mesa's OpenCL (rusticl): etc/OpenCL/vendors, as Nix's ocl-icd reads it.
+      ds =
+        flake.outputs.drivers.${system} or (
+          if mesa == null then [ ] else [ mesa ] ++ (if mesa ? opencl then [ mesa.opencl ] else [ ])
+        );
       mesa32 =
         if system == "x86_64-linux" then
           flake.inputs.nixpkgs.legacyPackages.${system}.pkgsi686Linux.mesa or null
@@ -71,6 +78,29 @@ in
     ++ map (d: describe "loader" d // out d // { loader = true; }) ls
     ++ map (d: describe "drivers" d // out d // { driver = true; }) ds
     ++ map (d: describe "drivers32" d // out d // { driver32 = true; }) ds32
+    ++ (
+      if gc == null then
+        [ ]
+      else if !(builtins.isBool (gc.auto or false)) then
+        throw "gc.auto must be true or false"
+      else if !(builtins.isInt keep) || keep < 1 then
+        throw "gc.keep must be a whole number of generations, at least 1"
+      else
+        [
+          {
+            attr = "gc";
+            name = "gc";
+            drvPath = "";
+            outputs = { };
+            install = [ ];
+            main = "";
+            gc = {
+              auto = gc.auto or false;
+              inherit keep;
+            };
+          }
+        ]
+    )
     ++ (
       if vars == { } then
         [ ]

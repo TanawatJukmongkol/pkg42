@@ -7,6 +7,8 @@ ID=pkg42-fhs-test-$$
 W=$(mktemp -d)
 export PKG42_CONFIG=$W/config PKG42_STATE=$W/state XDG_DATA_HOME=$W/data
 export PKG42_ROOT=$HOME/sgoinfre/.$ID PKG42_CACHE=$HOME/goinfre/.$ID
+# Never the real ~/.profile: sync writes the shims of this test into it.
+export PKG42_LOGIN=$W/profile
 fails=0
 cleanup() { chmod -R u+w "$PKG42_ROOT" "$PKG42_CACHE" 2>/dev/null; rm -rf "$PKG42_ROOT" "$PKG42_CACHE" "$W"; }
 trap cleanup EXIT
@@ -33,8 +35,16 @@ ok "user and home unchanged" v '[ $(id -u) = '"$(id -u)"' ] && touch $HOME/.'"$I
 ok "fakeroot" sh -c "[ \$($PKG42 shell --fakeroot -c id -u) = 0 ]"
 ok "nested shell" v "$PKG42 shell -c rg --version"
 ok "nested fakeroot" v "[ \$($PKG42 shell --fakeroot -c id -u) = 0 ]"
+# The fake root has every capability in its namespace, but the store's mount
+# comes from a more privileged one, so the kernel keeps it read-only.
+ok "fakeroot cannot make /nix writable" sh -c "! $PKG42 shell --fakeroot -c mount -o remount,bind,rw /nix"
+ok "... nor its temporary store" sh -c "! $PKG42 shell --fakeroot nixpkgs#jq -c mount -o remount,bind,rw /nix/store"
+ok "... nor when nested" v "! $PKG42 shell --fakeroot -c mount -o remount,bind,rw /nix"
 ok "run" sh -c "[ \"\$($PKG42 run nixpkgs#cowsay -- hi | grep -c hi)\" = 1 ]"
 ok "shell with another package" "$PKG42" shell nixpkgs#jq -c sh -c 'ls /usr/local/bin/jq && jq --version'
+ok "shell -p NAME -- CMD" "$PKG42" shell -p jq -- sh -c 'ls /usr/local/bin/jq && jq --version'
+ok "shell -p with options after it" sh -c "[ \$($PKG42 shell -p jq nixpkgs#tree --fakeroot -- sh -c 'tree --version >/dev/null && id -u') = 0 ]"
+ok "shell -p, no command: \$SHELL" sh -c "echo 'jq --version' | SHELL=/bin/sh $PKG42 shell -p jq"
 ok "exit status is passed on" sh -c "$PKG42 shell -c sh -c 'exit 7'; [ \$? = 7 ]"
 
 echo "# host compiler and tools inside"
@@ -110,6 +120,11 @@ ok "add a 32-bit program that uses OpenGL" "$PKG42" sync
 ok "32-bit drivers" v 'ls /run/opengl-driver-32/lib/dri/swrast_dri.so /run/opengl-driver-32/share/vulkan/icd.d/lvp_icd.i686.json'
 ok "32-bit EGL works" v 'e=$(for f in /nix/store/*-mesa-demos-*/bin/eglinfo; do od -An -tx1 -j4 -N1 "$f" | grep -q 01 && echo "$f"; done | head -1); [ -n "$e" ] && "$e" -B 2>&1 | grep -i "opengl.*renderer"'
 ok "64-bit drivers stay" v 'eglinfo -B 2>&1 | grep -i "opengl.*renderer"'
+# OpenCL alone brings the drivers too: without the 64-bit OpenGL program.
+ok "a program that uses OpenCL instead" sh -c "$PKG42 add clinfo && $PKG42 remove mesa-demos"
+ok "OpenCL vendors in the drivers" v 'grep -l RusticlOpenCL /run/opengl-driver/etc/OpenCL/vendors/*.icd'
+ok "OpenCL works: rusticl" v 'clinfo -l 2>&1 | tee cl | grep -i "platform.*rusticl"'
+ok "the host's OpenCL vendors stay in /etc" v "[ \"\$(ls /etc/OpenCL/vendors 2>&1)\" = \"$(ls /etc/OpenCL/vendors 2>&1)\" ]"
 echo "# two halves of the store"
 T=$PKG42_CACHE/nix/store; K=$PKG42_ROOT/nix/store
 before=$(ls "$K" | wc -l)
@@ -147,12 +162,13 @@ ok "list -q" sh -c "$PKG42 list -q | grep -x 'hello-.*'"
 
 echo "# robustness"
 ok "packages added in an open shell" v "! type pipes-rs 2>/dev/null && $PKG42 add pipes-rs && hash -r && pipes-rs --version"
-"$PKG42" shell nixpkgs#sl -c sh -c "touch $W/up; sleep 6; ls /usr/local/bin/sl >$W/jq; ls -L /usr/local/share/man/man1/rg.1.gz /usr/local/bin/rg >>$W/jq" & job=$!
+# The shell waits for $W/go, so it is still open while gc runs, however long.
+"$PKG42" shell nixpkgs#sl -c sh -c "touch $W/up; until [ -e $W/go ]; do sleep .1; done; ls /usr/local/bin/sl >$W/jq; ls -L /usr/local/share/man/man1/rg.1.gz /usr/local/bin/rg >>$W/jq" & job=$!
 until [ -e "$W/up" ]; do sleep .1; done
 n=$(ls "$PKG42_CACHE/fhs" | wc -l)
 "$PKG42" gc >/dev/null
 ok "gc keeps the layer in use" sh -c "[ \$(ls $PKG42_CACHE/fhs | wc -l) -le $n ] && [ \$(ls $PKG42_CACHE/fhs | wc -l) -ge 2 ] && kill -0 $job"
-wait $job
+touch "$W/go"; wait $job
 ok "... and it still worked" grep -q /usr/local/bin/sl "$W/jq"
 ok "layers are made again" sh -c "rm -rf $PKG42_CACHE/fhs; $PKG42_STATE/bin/rg --version"
 ok "parallel first runs" sh -c "rm -rf $PKG42_CACHE/fhs; for i in 1 2 3 4 5 6; do $PKG42_STATE/bin/hello & done >$W/p; wait; [ \$(wc -l <$W/p) = 6 ]"
@@ -163,5 +179,19 @@ ok "host programs survive a wiped store" v "cd / && mv $PKG42_ROOT/nix/store $PK
 sed -i 's/loader\.\${system}/unused/' "$PKG42_CONFIG/flake.nix"
 ok "works without a loader list" "$PKG42" sync
 ok "... on the host's loader" v 'readlink /lib64/ld-linux-x86-64.so.2 && ./m && rg --version'
+
+echo "# automatic gc"
+# Not installed, so it goes to goinfre.
+"$PKG42" shell nixpkgs#figlet -c true >/dev/null 2>&1
+sed -i 's/# gc = { auto = true; keep = 3; };/gc = { auto = true; keep = 0; };/' "$PKG42_CONFIG/flake.nix"
+ok "a bad gc.keep is refused" sh -c "! $PKG42 sync >$W/bad 2>&1 && grep 'gc.keep must be' $W/bad"
+sed -i 's/gc = { auto = true; keep = 0; };/gc = { auto = true; keep = 2; };/' "$PKG42_CONFIG/flake.nix"
+ok "sync collects garbage" sh -c "$PKG42 sync | grep 'sgoinfre: deleted' && [ \$(ls $PKG42_STATE/generations | wc -l) = 2 ]"
+ok "... but leaves goinfre alone" sh -c "ls -d $PKG42_CACHE/nix/store/*-figlet-*"
+ok "add collects garbage too" sh -c "$PKG42 add cowsay | grep 'sgoinfre: deleted' && [ \$(ls $PKG42_STATE/generations | wc -l) = 2 ]"
+ok "gc keeps what the profile says" sh -c "$PKG42 gc | grep -v 'removed generation' && [ \$(ls $PKG42_STATE/generations | wc -l) = 2 ]"
+ok "rollback still works" "$PKG42" rollback
+sed -i 's/gc = { auto = true; keep = 2; };/gc = { auto = false; keep = 2; };/' "$PKG42_CONFIG/flake.nix"
+ok "auto = false turns it off" sh -c "! $PKG42 add sl | grep sgoinfre && [ \$(ls $PKG42_STATE/generations | wc -l) = 3 ]"
 
 echo; echo "$fails failure(s)"; exit $((fails > 0))

@@ -190,7 +190,7 @@ binary cache.
 
 ### Dotfiles (homeless-mgr)
 
-With homeless-mgr (a flake library, like Home Manager), the
+With [homeless-mgr](https://github.com/TanawatJukmongkol/homeless-mgr) (a flake library, like Home Manager), the
 profile's `homeless.x86_64-linux` output puts read-only files under `/` and in
 home, and keeps each package's dotfiles in an overlay of its own instead of in
 home:
@@ -208,7 +208,7 @@ A redirected package sees your real home, but what it writes to dot entries
 a view gets its own home, so in such a view the shims come before
 `/usr/local/bin` in `PATH`. `pkg list` shows the overlays' sizes; `pkg gc`
 offers to delete those of packages that are no longer installed. See
-homeless-mgr's README for the details.
+[homeless-mgr's README](https://github.com/TanawatJukmongkol/homeless-mgr#readme) for the details.
 
 ## Interrupted sessions
 

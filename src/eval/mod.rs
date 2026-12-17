@@ -153,9 +153,15 @@ impl EvalIO for EvalState {
         Some(STORE.into())
     }
 
-    /// Pure evaluation: the environment is empty.
-    fn get_env(&self, _: &OsStr) -> Option<OsString> {
-        None
+    /// Pure evaluation: the environment is empty, except for
+    /// `NIXPKGS_ALLOW_UNFREE`, which nixpkgs' own config reads via
+    /// `builtins.getEnv` to gate unfree packages.
+    fn get_env(&self, key: &OsStr) -> Option<OsString> {
+        if key == "NIXPKGS_ALLOW_UNFREE" {
+            std::env::var_os(key)
+        } else {
+            None
+        }
     }
 }
 

@@ -37,11 +37,11 @@ const COMMANDS: [(&str, &str); 22] = [
 ];
 /// Enough for any prefix worth completing.
 const LIMIT: usize = 2000;
-/// Off until it has guardrails: it was suspected of freezing a workstation (a
-/// missing index made every Tab spawn a background download, with no limit on
-/// how many ran at once). While off, `pkg env` registers no completion and
-/// `pkg complete` answers nothing, also for shells opened before.
-pub const ENABLED: bool = false;
+/// A missing index used to make every Tab spawn a background download, with
+/// no limit on how many ran at once, and was suspected of freezing a
+/// workstation that way. `fetch_index_later` now checks a lock first so at
+/// most one download is ever in flight; this flag can stay on.
+pub const ENABLED: bool = true;
 
 pub fn run(sys: &Sys, words: &[String]) -> Result<()> {
     if !ENABLED {
@@ -143,7 +143,7 @@ fn packages(sys: &Sys, prefix: &str, put: &str) -> Vec<String> {
         let _ = write_names(&index, &names);
     }
     let Ok(text) = fs::read_to_string(&names) else {
-        fetch_index_later();
+        fetch_index_later(&index);
         return vec![];
     };
     // Sorted: the matches are together.
@@ -165,7 +165,20 @@ fn write_names(index: &Path, names: &Path) -> Result<()> {
 }
 
 /// Completion must not wait for a download; the next one will have it.
-fn fetch_index_later() {
+/// At most one fetch runs at a time: every Tab press otherwise ends up here,
+/// and spawning one unguarded helper per keystroke is what used to pile up
+/// background downloads until the workstation froze. Check-then-spawn has a
+/// race (two fetches can still start together), but `commands::index` holds
+/// the same lock while downloading, so a second spawn just finds it busy and
+/// returns without doing anything.
+fn fetch_index_later(index: &Path) {
+    let lock = index.with_extension("lock");
+    let Some(dir) = lock.parent() else { return };
+    let _ = fs::create_dir_all(dir);
+    match crate::fetch::lock_file(&lock, libc::LOCK_EX | libc::LOCK_NB) {
+        Ok(held) => drop(held), // nobody else is fetching right now
+        Err(_) => return,       // a fetch is already in flight; don't pile on
+    }
     let _ = Command::new("/proc/self/exe")
         .arg0(crate::own::COMMAND)
         .args(["search", "--index-only"])

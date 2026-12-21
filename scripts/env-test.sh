@@ -82,9 +82,11 @@ else
   ok "zsh: add" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c2; }; words=(pkg add hel); CURRENT=3; _pkg42; t "grep -q hello-wayland c2"; t "! grep -q htop c2"'
   ok "zsh: remove" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c3; }; words=(pkg remove ""); CURRENT=3; _pkg42; t "grep -q hello c3"; t "! grep -q wayland c3"'
   ok "zsh: no space after nixpkgs#" in_zsh 'compadd() { local a=${@[-1]}; print -r -- "$* :: ${(P)a}" >>c4; }; words=(pkg shell ""); CURRENT=3; _pkg42; t "grep -q -- \"-S  -a n :: nixpkgs#\" c4"'
-  ok "zsh: registered at the first prompt" sh -c "cd $W && zsh -fic 'autoload -Uz compinit; eval \"\$(\$HOOK_PKG42 env zsh)\"; compinit -u -D; _pkg42_hook; [[ \$_comps[pkg42] = _pkg42 ]]'"
+  ok "zsh: registered at the first prompt" sh -c "cd $W && zsh -fic 'autoload -Uz compinit; eval \"\$(\$HOOK_PKG42 env zsh)\"; compinit -u -D; _pkg42_hook; [[ \$_comps[pkg] = _pkg42 ]]'"
   ok "bash" in_bash 'COMP_WORDS=(pkg add ht); COMP_CWORD=2; _pkg42_complete; t "[ \"${COMPREPLY[*]}\" = htop ]"'
   ok "fish" sh -c "type fish >/dev/null 2>&1 || exit 0; fish -N -c '$PKG42 env fish | source; complete -C \"pkg add hel\"' | grep -q hello-wayland"
+  # Stub index, real package names below would not be in it.
+  rm -rf "$PKG42_CACHE/index"
 fi
 
 echo "# projects"

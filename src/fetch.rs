@@ -56,7 +56,7 @@ impl Scratch {
     }
 }
 
-fn lock_file(p: &Path, how: libc::c_int) -> Result<fs::File> {
+pub(crate) fn lock_file(p: &Path, how: libc::c_int) -> Result<fs::File> {
     let f = fs::OpenOptions::new()
         .create(true)
         .truncate(false)

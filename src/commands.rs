@@ -885,40 +885,58 @@ fn collect(sys: &Sys, keep: usize, temp: bool) -> Result<()> {
 }
 
 /// The package index of the user's nixpkgs: [name, version, description].
-/// Downloaded if older than a week.
-pub fn index(sys: &Sys) -> Result<PathBuf> {
+/// Downloaded if older than a week. `wait`: block until a download already in
+/// progress (elsewhere) finishes, instead of returning whatever is on disk.
+pub fn index(sys: &Sys, wait: bool) -> Result<PathBuf> {
     let channel = search_channel(sys);
     let dir = sys.layout.cache.join("index");
     let f = dir.join(format!("{channel}.json"));
-    let fresh = fs::metadata(&f)
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 7 * 86400));
-    if !fresh {
-        eprintln!("downloading the package index of {channel}...");
-        let body = sys.http.need(&format!(
-            "https://channels.nixos.org/{channel}/packages.json.br"
-        ))?;
-        let mut s = Vec::new();
-        decompress("br", body)?.read_to_end(&mut s)?;
-        let v: serde_json::Value = serde_json::from_slice(&s)?;
-        let slim: Vec<[&str; 3]> = v["packages"]
-            .as_object()
-            .context("unexpected index format")?
-            .iter()
-            .map(|(k, p)| {
-                [
-                    k.as_str(),
-                    p["version"].as_str().unwrap_or(""),
-                    p["meta"]["description"].as_str().unwrap_or(""),
-                ]
-            })
-            .collect();
-        mkdirs(&dir)?;
-        let mut names: Vec<&str> = slim.iter().map(|e| e[0]).collect();
-        names.sort_unstable();
-        write_atomic(&names_file(&f), (names.join("\n") + "\n").as_bytes())?;
-        write_atomic(&f, &serde_json::to_vec(&slim)?)?;
+    let is_fresh = |f: &Path| {
+        fs::metadata(f)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 7 * 86400))
+    };
+    if is_fresh(&f) {
+        return Ok(f);
     }
+    mkdirs(&dir)?;
+    // At most one download at a time: an unguarded one here once let every Tab
+    // press spawn its own, piling up until the workstation froze.
+    let how = if wait {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
+    let Ok(_lock) = crate::fetch::lock_file(&f.with_extension("lock"), how) else {
+        // Already being fetched; the holder will leave a result for next time.
+        return Ok(f);
+    };
+    if is_fresh(&f) {
+        return Ok(f);
+    }
+    eprintln!("downloading the package index of {channel}...");
+    let body = sys.http.need(&format!(
+        "https://channels.nixos.org/{channel}/packages.json.br"
+    ))?;
+    let mut s = Vec::new();
+    decompress("br", body)?.read_to_end(&mut s)?;
+    let v: serde_json::Value = serde_json::from_slice(&s)?;
+    let slim: Vec<[&str; 3]> = v["packages"]
+        .as_object()
+        .context("unexpected index format")?
+        .iter()
+        .map(|(k, p)| {
+            [
+                k.as_str(),
+                p["version"].as_str().unwrap_or(""),
+                p["meta"]["description"].as_str().unwrap_or(""),
+            ]
+        })
+        .collect();
+    let mut names: Vec<&str> = slim.iter().map(|e| e[0]).collect();
+    names.sort_unstable();
+    write_atomic(&names_file(&f), (names.join("\n") + "\n").as_bytes())?;
+    write_atomic(&f, &serde_json::to_vec(&slim)?)?;
     Ok(f)
 }
 
@@ -938,12 +956,12 @@ pub fn index_path(sys: &Sys) -> PathBuf {
 
 fn search(sys: &Sys, words: &[String]) -> Result<()> {
     if words == ["--index-only"] {
-        return index(sys).map(drop);
+        return index(sys, false).map(drop);
     }
     if words.is_empty() {
         bail!("search for what?");
     }
-    let f = index(sys)?;
+    let f = index(sys, true)?;
     let index: Vec<[String; 3]> = serde_json::from_slice(&fs::read(&f)?)?;
     let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
     let mut hits: Vec<(usize, &[String; 3])> = index

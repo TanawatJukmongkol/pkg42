@@ -35,21 +35,51 @@ if ! "$pkg" --version >/dev/null 2>&1; then
     make -s
     pkg=$built
 fi
+# tack (a dendritic-layout profile's own input manager) owns the input URLs
+# in .tack/pins.toml instead of flake.nix; `pkg update` has nothing to lock
+# there, so the refresh goes through tack instead.
+tack_pins=$config/.tack/pins.toml
+configured=false
+grep -q 'inputs.pkg42' "$config/flake.nix" 2>/dev/null && configured=true
+[ -f "$tack_pins" ] && grep -q '^\[inputs\.pkg42\]' "$tack_pins" && configured=true
+
+# Versions before 0.3.1 do not hand over to the new one, and versions before
+# 0.6.4 cannot (they look for bin/pkg42): a pkg built here finishes.
+resync() {
+    case $(readlink "$state/bin/pkg" 2>/dev/null) in
+    ../self/*) "$state/bin/pkg" sync ;;
+    *) [ -x "$built" ] || make -s; "$built" sync ;;
+    esac
+}
+
 if [ ! -e "$config/flake.nix" ]; then
     "$pkg" init "$url"
     "$pkg" sync
-elif grep -q 'inputs.pkg42' "$config/flake.nix"; then
+elif [ "$configured" = true ] && [ -f "$tack_pins" ]; then
+    # Point an older profile at where pkg42 comes from now ("gh:" and
+    # "github:" are the same to tack, via its [shorturls] table).
+    case $url in
+    github:*) alt="gh:${url#github:}" ;;
+    *) alt=$url ;;
+    esac
+    if ! grep -qF "url = \"$url\"" "$tack_pins" && ! grep -qF "url = \"$alt\"" "$tack_pins"; then
+        sed -i "/^\[inputs\.pkg42\]/,/^\[/ s#^url *= *\"[^\"]*\"#url = \"$url\"#" "$tack_pins"
+    fi
+    tack update pkg42
+    resync
+elif [ "$configured" = true ]; then
     # Point an older profile (home mirror) at where pkg42 comes from now.
     if ! grep -qF "inputs.pkg42.url = \"$url\";" "$config/flake.nix"; then
         sed -i "s#^\([[:space:]]*inputs\.pkg42\.url = \)\"git+file://[^\"]*\";#\1\"$url\";#" "$config/flake.nix"
     fi
     "$pkg" update pkg42
-    # Versions before 0.3.1 do not hand over to the new one, and versions before
-    # 0.6.4 cannot (they look for bin/pkg42): a pkg built here finishes.
-    case $(readlink "$state/bin/pkg" 2>/dev/null) in
-    ../self/*) "$state/bin/pkg" sync ;;
-    *) [ -x "$built" ] || make -s; "$built" sync ;;
-    esac
+    resync
+elif [ -d "$config/.tack" ]; then
+    echo "$tack_pins has no [inputs.pkg42]. Add this to it:" >&2
+    echo "  [inputs.pkg42]" >&2
+    echo "  url = \"$url\"" >&2
+    echo "and, in a module's packages output:  inherit (inputs.pkg42.packages.\${system}) pkg42;" >&2
+    exit 1
 else
     echo "$config/flake.nix has no input pkg42. Add this to it:" >&2
     echo "  inputs.pkg42.url = \"$url\";" >&2
